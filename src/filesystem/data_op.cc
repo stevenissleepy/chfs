@@ -4,17 +4,20 @@
 
 namespace chfs {
 
-// {Your code here}
 auto FileOperation::alloc_inode(InodeType type) -> ChfsResult<inode_id_t> {
-  inode_id_t inode_id = static_cast<inode_id_t>(0);
-  auto inode_res = ChfsResult<inode_id_t>(inode_id);
 
-  // TODO:
   // 1. Allocate a block for the inode.
+  auto block_res = this->block_allocator_->allocate();
+  if (block_res.is_err()) {
+    return ChfsResult<inode_id_t>(block_res.unwrap_error());
+  }
+  auto bid = block_res.unwrap();
+
   // 2. Allocate an inode.
-  // 3. Initialize the inode block
-  //    and write the block back to block manager.
-  UNIMPLEMENTED();
+  auto inode_res = this->inode_manager_->allocate_inode(type, bid);
+  if (inode_res.is_err()) {
+    return ChfsResult<inode_id_t>(inode_res.unwrap_error());
+  }
 
   return inode_res;
 }
@@ -56,7 +59,6 @@ auto FileOperation::write_file_w_off(inode_id_t id, const char *data, u64 sz,
   return ChfsResult<u64>(sz);
 }
 
-// {Your code here}
 auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
     -> ChfsNullResult {
   auto error_code = ErrorType::DONE;
@@ -64,6 +66,7 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
   usize old_block_num = 0;
   usize new_block_num = 0;
   u64 original_file_sz = 0;
+  block_id_t bid = 0;
 
   // 1. read the inode
   std::vector<u8> inode(block_size);
@@ -94,18 +97,56 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
   old_block_num = calculate_block_sz(original_file_sz, block_size);
   new_block_num = calculate_block_sz(content.size(), block_size);
 
+  if (old_block_num > inlined_blocks_num) {
+    auto indirect_block_id = inode_p->get_indirect_block_id();
+    auto indirect_block_res = this->block_manager_->read_block(
+        indirect_block_id, indirect_block.data());
+    if (indirect_block_res.is_err()) {
+      error_code = indirect_block_res.unwrap_error();
+      goto err_ret;
+    }
+  }
+
   if (new_block_num > old_block_num) {
     // If we need to allocate more blocks.
     for (usize idx = old_block_num; idx < new_block_num; ++idx) {
 
-      // TODO: Implement the case of allocating more blocks.
-      // 1. Allocate a block.
-      // 2. Fill the allocated block id to the inode.
-      //    You should pay attention to the case of indirect block.
-      //    You may use function `get_or_insert_indirect_block`
-      //    in the case of indirect block.
-      UNIMPLEMENTED();
+      // Implement the case of allocating more blocks.
+      if (idx < inlined_blocks_num) {
+        auto alloc_res = this->block_allocator_->allocate();
+        if (alloc_res.is_err()) {
+          error_code = alloc_res.unwrap_error();
+          goto err_ret;
+        }
+        inode_p->blocks[idx] = alloc_res.unwrap();
+      } else {
+        auto indirect_block_res =
+            inode_p->get_or_insert_indirect_block(this->block_allocator_);
+        if (indirect_block_res.is_err()) {
+          error_code = indirect_block_res.unwrap_error();
+          goto err_ret;
+        }
+        // allocate a block
+        auto block_res = this->block_allocator_->allocate();
+        if (block_res.is_err()) {
+          error_code = block_res.unwrap_error();
+          goto err_ret;
+        }
+        // write the block id to the indirect block
+        auto bid = block_res.unwrap();
+        auto data = reinterpret_cast<block_id_t *>(indirect_block.data());
+        data[idx - inlined_blocks_num] = bid;
+      }
+    }
 
+    // If there exists indirect block, write it back.
+    if (indirect_block.size() != 0) {
+      auto write_res =
+          inode_p->write_indirect_block(this->block_manager_, indirect_block);
+      if (write_res.is_err()) {
+        error_code = write_res.unwrap_error();
+        goto err_ret;
+      }
     }
 
   } else {
@@ -113,14 +154,25 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
     for (usize idx = new_block_num; idx < old_block_num; ++idx) {
       if (inode_p->is_direct_block(idx)) {
 
-        // TODO: Free the direct extra block.
-        UNIMPLEMENTED();
+        // Free the direct extra block.
+        auto bid = inode_p->blocks[idx];
+        auto res = this->block_allocator_->deallocate(bid);
+        inode_p->blocks[idx] = KInvalidBlockID;
+        if (res.is_err()) {
+          error_code = res.unwrap_error();
+          goto err_ret;
+        }
 
       } else {
 
-        // TODO: Free the indirect extra block.
-        UNIMPLEMENTED();
-
+        // Free the indirect extra block.
+        auto data = reinterpret_cast<block_id_t *>(indirect_block.data());
+        auto bid = data[idx - inlined_blocks_num];
+        auto res = block_allocator_->deallocate(bid);
+        if (res.is_err()) {
+          error_code = res.unwrap_error();
+          goto err_ret;
+        }
       }
     }
 
@@ -156,18 +208,22 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
 
       if (inode_p->is_direct_block(block_idx)) {
 
-        // TODO: Implement getting block id of current direct block.
-        UNIMPLEMENTED();
-
+        // Implement getting block id of current direct block.
+        bid = inode_p->blocks[block_idx];
       } else {
 
-        // TODO: Implement getting block id of current indirect block.
-        UNIMPLEMENTED();
-
+        // Implement getting block id of current indirect block.
+        bid = reinterpret_cast<block_id_t *>(
+            indirect_block.data())[block_idx - inlined_blocks_num];
       }
 
-      // TODO: Write to current block.
-      UNIMPLEMENTED();
+      // Write to current block.
+      auto write_res =
+          block_manager_->write_partial_block(bid, buffer.data(), 0, sz);
+      if (write_res.is_err()) {
+        error_code = write_res.unwrap_error();
+        goto err_ret;
+      }
 
       write_sz += sz;
       block_idx += 1;
@@ -184,7 +240,7 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
       error_code = write_res.unwrap_error();
       goto err_ret;
     }
-    if (indirect_block.size() != 0) {
+    if (new_block_num > inlined_blocks_num) {
       write_res =
           inode_p->write_indirect_block(this->block_manager_, indirect_block);
       if (write_res.is_err()) {
@@ -201,7 +257,6 @@ err_ret:
   return ChfsNullResult(error_code);
 }
 
-// {Your code here}
 auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
   auto error_code = ErrorType::DONE;
   std::vector<u8> content;
@@ -216,6 +271,7 @@ auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
   auto inode_p = reinterpret_cast<Inode *>(inode.data());
   u64 file_sz = 0;
   u64 read_sz = 0;
+  block_id_t bid = 0;
 
   auto inode_res = this->inode_manager_->read_inode(id, inode);
   if (inode_res.is_err()) {
@@ -227,6 +283,18 @@ auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
   file_sz = inode_p->get_size();
   content.reserve(file_sz);
 
+  // If there exists indirect block, read it.
+  if (calculate_block_sz(file_sz, block_size) >
+      inode_p->get_direct_block_num()) {
+    auto indirect_block_id = inode_p->get_indirect_block_id();
+    auto indirect_block_res = this->block_manager_->read_block(
+        indirect_block_id, indirect_block.data());
+    if (indirect_block_res.is_err()) {
+      error_code = indirect_block_res.unwrap_error();
+      goto err_ret;
+    }
+  }
+
   // Now read the file
   while (read_sz < file_sz) {
     auto sz = ((inode_p->get_size() - read_sz) > block_size)
@@ -236,16 +304,25 @@ auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
 
     // Get current block id.
     if (inode_p->is_direct_block(read_sz / block_size)) {
-      // TODO: Implement the case of direct block.
-      UNIMPLEMENTED();
+      // Implement the case of direct block.
+      auto data = reinterpret_cast<block_id_t *>(inode_p->blocks);
+      bid = data[read_sz / block_size];
+
     } else {
-      // TODO: Implement the case of indirect block.
-      UNIMPLEMENTED();
+      // Implement the case of indirect block.
+      auto data = reinterpret_cast<block_id_t *>(indirect_block.data());
+      bid = data[(read_sz / block_size) - inode_p->get_direct_block_num()];
     }
 
-    // TODO: Read from current block and store to `content`.
-    UNIMPLEMENTED();
-    
+    // Read from current block and store to `content`.
+    auto buffer_res = this->block_manager_->read_block(bid, buffer.data());
+    if (buffer_res.is_err()) {
+      error_code = buffer_res.unwrap_error();
+      goto err_ret;
+    }
+
+    content.insert(content.end(), buffer.begin(), buffer.begin() + sz);
+
     read_sz += sz;
   }
 
