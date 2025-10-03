@@ -248,7 +248,7 @@ auto InodeManager::free_inode(inode_id_t id) -> ChfsNullResult {
 
   // 1. Clear the inode table entry.
   auto inode_id = LOGIC_2_RAW(id);
-  auto get_res = this->get(inode_id);
+  auto get_res = this->get(id);
   if (get_res.is_err()) {
     return ChfsNullResult(get_res.unwrap_error());
   }

@@ -53,22 +53,18 @@ void parse_directory(std::string &src, std::list<DirectoryEntry> &list) {
   std::stringstream ss(src);
   std::string entry_str;
 
-  // Split by '/'
   while (std::getline(ss, entry_str, '/')) {
     if (entry_str.empty()) {
       continue;
     }
 
     size_t colon_pos = entry_str.find(':');
-
-    // Malformed entry, skip
     if (colon_pos == std::string::npos) {
       continue;
     }
 
     std::string name = entry_str.substr(0, colon_pos);
     std::string id_str = entry_str.substr(colon_pos + 1);
-
     if (!name.empty() && !id_str.empty()) {
       list.push_back({name, string_to_inode_id(id_str)});
     }
@@ -102,15 +98,15 @@ auto read_directory(FileOperation *fs, inode_id_t id,
 
 auto FileOperation::lookup(inode_id_t id, const char *name)
     -> ChfsResult<inode_id_t> {
-  std::list<DirectoryEntry> list;
+  std::list<DirectoryEntry> entries;
 
-  auto read_res = read_directory(this, id, list);
+  auto read_res = read_directory(this, id, entries);
   if (read_res.is_err()) {
     return ChfsResult<inode_id_t>(read_res.unwrap_error());
   }
 
   std::string target_name(name);
-  for (const auto &entry : list) {
+  for (const auto &entry : entries) {
     if (entry.name == target_name) {
       return ChfsResult<inode_id_t>(entry.id);
     }
@@ -132,24 +128,23 @@ auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
   }
 
   // 2. Create the new inode.
-  auto inode_res = this->alloc_inode(type);
-  if (inode_res.is_err()) {
-    return ChfsResult<inode_id_t>(inode_res.unwrap_error());
+  auto alloc_res = this->alloc_inode(type);
+  if (alloc_res.is_err()) {
+    return ChfsResult<inode_id_t>(alloc_res.unwrap_error());
   }
-  auto new_inode_id = inode_res.unwrap();
+  auto new_inode_id = alloc_res.unwrap();
 
   // 3. Append the new entry to the parent directory.
-  auto read_res = this->read_file(id);
+  std::list<DirectoryEntry> entries;
+  auto read_res = read_directory(this, id, entries);
   if (read_res.is_err()) {
-    remove_file(new_inode_id);
     return ChfsResult<inode_id_t>(read_res.unwrap_error());
   }
-  auto data = read_res.unwrap();
-  std::string new_dir(data.begin(), data.end());
-  new_dir = append_to_directory(new_dir, name, new_inode_id);
-  std::vector<u8> new_dir_vec(new_dir.begin(), new_dir.end());
 
-  auto write_res = write_file(id, new_dir_vec);
+  auto new_dir = dir_list_to_string(entries);
+  new_dir = append_to_directory(new_dir, std::string(name), new_inode_id);
+  auto new_dir_vec = std::vector<u8>(new_dir.begin(), new_dir.end());
+  auto write_res = this->write_file(id, new_dir_vec);
   if (write_res.is_err()) {
     return ChfsResult<inode_id_t>(write_res.unwrap_error());
   }
@@ -160,7 +155,6 @@ auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
 auto FileOperation::unlink(inode_id_t parent, const char *name)
     -> ChfsNullResult {
 
-  // TODO:
   // 1. Remove the file, you can use the function `remove_file`
   // 2. Remove the entry from the directory.
   // UNIMPLEMENTED();
