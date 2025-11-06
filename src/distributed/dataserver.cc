@@ -118,7 +118,7 @@ auto DataServer::alloc_block() -> std::pair<block_id_t, version_t> {
   auto block_version =
       *reinterpret_cast<version_t *>(buffer + block_id * sizeof(version_t));
   block_version += 1;
-  auto version = reinterpret_cast<const u8 *>(block_version);
+  auto version = reinterpret_cast<const u8 *>(&block_version);
 
   // write back the updated version info
   auto write_res = block_allocator_->bm->write_partial_block(
@@ -146,7 +146,7 @@ auto DataServer::free_block(block_id_t block_id) -> bool {
   auto block_version =
       *reinterpret_cast<version_t *>(buffer + block_id * sizeof(version_t));
   block_version += 1;
-  auto version = reinterpret_cast<const u8 *>(block_version);
+  auto version = reinterpret_cast<const u8 *>(&block_version);
 
   // delete the block from allocator
   auto free_res = block_allocator_->deallocate(block_id);
