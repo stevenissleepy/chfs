@@ -93,9 +93,10 @@ auto BlockManager::write_block(block_id_t block_id, const u8 *data)
     }
   }
   
+  CHFS_ASSERT(block_id < this->block_cnt, "block id out of range");
 
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  auto offset = block_id * this->block_sz;
+  std::memcpy(this->block_data + offset, data, this->block_sz);
   this->write_fail_cnt++;
   return KNullOk;
 }
@@ -110,24 +111,30 @@ auto BlockManager::write_partial_block(block_id_t block_id, const u8 *data,
     }
   }
 
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  CHFS_ASSERT(block_id < this->block_cnt, "block id out of range");
+  CHFS_ASSERT(offset + len <= this->block_sz, "write out of range");
+  CHFS_ASSERT(data != nullptr, "data is nullptr");
+
+  u64 write_offset = (u64)block_id * (u64)this->block_sz + (u64)offset;
+  std::memcpy(this->block_data + write_offset, data, len);
   this->write_fail_cnt++;
   return KNullOk;
 }
 
 auto BlockManager::read_block(block_id_t block_id, u8 *data) -> ChfsNullResult {
+  CHFS_ASSERT(block_id < this->block_cnt, "block id out of range");
 
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  auto offset = block_id * this->block_sz;
+  std::memcpy(data, this->block_data + offset, this->block_sz);
 
   return KNullOk;
 }
 
 auto BlockManager::zero_block(block_id_t block_id) -> ChfsNullResult {
-  
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  CHFS_ASSERT(block_id < this->block_cnt, "block id out of range");
+
+  auto offset = block_id * this->block_sz;
+  std::memset(this->block_data + offset, 0, this->block_sz);
 
   return KNullOk;
 }
