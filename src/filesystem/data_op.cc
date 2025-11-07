@@ -107,8 +107,8 @@ auto FileOperation::write_file(inode_id_t id, const std::vector<u8> &content)
     }
   }
 
+  // If we need to allocate more blocks.
   if (new_block_num > old_block_num) {
-    // If we need to allocate more blocks.
     for (usize idx = old_block_num; idx < new_block_num; ++idx) {
 
       // Implement the case of allocating more blocks.

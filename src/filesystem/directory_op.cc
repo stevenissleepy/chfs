@@ -155,28 +155,26 @@ auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
 auto FileOperation::unlink(inode_id_t parent, const char *name)
     -> ChfsNullResult {
 
-  // 1. Remove the file, you can use the function `remove_file`
-  // 2. Remove the entry from the directory.
-  // UNIMPLEMENTED();
-
+  // Remove the file, you can use the function `remove_file`
   auto lookup_result = lookup(parent, name);
   if (lookup_result.is_err()) {
     return ChfsNullResult(lookup_result.unwrap_error());
   }
   remove_file(lookup_result.unwrap());
-  // 2. Remove the entry from the directory.
-  auto read_parent_result = read_file(parent);
+
+  // Remove the entry from the directory.
+  std::list<DirectoryEntry> entries;
+  auto read_parent_result = read_directory(this, parent, entries);
   if (read_parent_result.is_err()) {
     std::cout << "ERROR: "
               << static_cast<int>(read_parent_result.unwrap_error()) << "  "
               << __LINE__ << std::endl;
     return ChfsNullResult(read_parent_result.unwrap_error());
   }
-  auto previous_vec = read_parent_result.unwrap();
-  auto previous_string = std::string(previous_vec.begin(), previous_vec.end());
-  auto after_string = rm_from_directory(previous_string, name);
-  auto write_parent_result = write_file(
-      parent, std::vector<u8>(after_string.begin(), after_string.end()));
+  auto previous_dir = dir_list_to_string(entries);
+  auto new_dir = rm_from_directory(previous_dir, name);
+  auto new_dir_bin = std::vector<u8>(new_dir.begin(), new_dir.end());
+  auto write_parent_result = write_file(parent, new_dir_bin);
   if (write_parent_result.is_err()) {
     std::cout << "ERROR: "
               << static_cast<int>(read_parent_result.unwrap_error()) << "  "

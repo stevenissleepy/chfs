@@ -243,8 +243,11 @@ private:
   [[maybe_unused]] bool is_checkpoint_enabled_;
 
   /**
-   * {You can add anything you want here}
+   * lock for concurrency
    */
+  std::mutex inode_mutex_;
+  std::mutex mkinode_mutex_;
+  auto read_inode_block(inode_id_t id, u8 *buffer) -> bool;
 };
 
 } // namespace chfs

@@ -49,7 +49,6 @@ auto FileOperation::get_free_blocks_num() const -> ChfsResult<u64> {
 auto FileOperation::remove_file(inode_id_t id) -> ChfsNullResult {
   auto error_code = ErrorType::DONE;
   const auto block_size = this->block_manager_->block_size();
-
   std::vector<u8> inode(block_size);
 
   std::vector<block_id_t> free_set;
