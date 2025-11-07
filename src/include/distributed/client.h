@@ -13,6 +13,7 @@
 
 #include "common/config.h"
 #include "common/result.h"
+#include "distributed/metadata_server.h"
 #include "librpc/client.h"
 #include "metadata/inode.h"
 
@@ -142,6 +143,11 @@ private:
   std::shared_ptr<RpcClient>
       metadata_server_; // Currently only one metadata server
   mac_id_t num_data_servers;
+
+  auto get_block_map(inode_id_t id) -> ChfsResult<std::vector<BlockInfo>>;
+  auto alloc_block(inode_id_t id) -> ChfsResult<BlockInfo>;
+  auto write_block(BlockInfo block_info, usize offset, std::vector<u8> &data)
+      -> ChfsNullResult;
 };
 
 } // namespace chfs
