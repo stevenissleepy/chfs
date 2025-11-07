@@ -68,23 +68,25 @@ auto InodeManager::create_from_block_manager(std::shared_ptr<BlockManager> bm,
 
 auto InodeManager::allocate_inode(InodeType type, block_id_t bid)
     -> ChfsResult<inode_id_t> {
-  auto iter_res = BlockIterator::create(this->bm.get(), 1 + n_table_blocks,
-                                        1 + n_table_blocks + n_bitmap_blocks);
-  if (iter_res.is_err()) {
-    return ChfsResult<inode_id_t>(iter_res.unwrap_error());
+  // get the iterator for the inode bitmap blocks
+  auto bitmap_block_id = 1 + n_table_blocks;
+  auto create_res = BlockIterator::create(this->bm.get(), bitmap_block_id,
+                                          bitmap_block_id + n_bitmap_blocks);
+  if (create_res.is_err()) {
+    return ChfsResult<inode_id_t>(create_res.unwrap_error());
   }
-
-  inode_id_t count = 0;
+  auto iter = create_res.unwrap();
 
   // Find an available inode ID.
-  for (auto iter = iter_res.unwrap(); iter.has_next();
+  inode_id_t count = 0;
+  for (auto iter = create_res.unwrap(); iter.has_next();
        iter.next(bm->block_size()).unwrap(), count++) {
     auto data = iter.unsafe_get_value_ptr<u8>();
     auto bitmap = Bitmap(data, bm->block_size());
     auto free_idx = bitmap.find_first_free();
 
+    // If there is an available inode ID.
     if (free_idx) {
-      // If there is an available inode ID.
 
       // Setup the bitmap.
       bitmap.set(free_idx.value());
@@ -216,7 +218,6 @@ auto InodeManager::get_type_attr(inode_id_t id)
       std::make_pair(inode_p->type, inode_p->inner_attr));
 }
 
-// Note: the buffer must be as large as block size
 auto InodeManager::read_inode(inode_id_t id, std::vector<u8> &buffer)
     -> ChfsResult<block_id_t> {
   if (id >= max_inode_supported - 1) {
@@ -238,7 +239,7 @@ auto InodeManager::read_inode(inode_id_t id, std::vector<u8> &buffer)
   if (read_res.is_err()) {
     return ChfsResult<block_id_t>(read_res.unwrap_error());
   }
-  
+
   return ChfsResult<block_id_t>(block_id);
 }
 
@@ -249,7 +250,7 @@ auto InodeManager::free_inode(inode_id_t id) -> ChfsNullResult {
     return ChfsNullResult(ErrorType::INVALID_ARG);
   }
 
-  // 1. Clear the inode table entry.
+  // Clear the inode table entry.
   auto inode_id = LOGIC_2_RAW(id);
   auto get_res = this->get(id);
   if (get_res.is_err()) {
@@ -265,19 +266,44 @@ auto InodeManager::free_inode(inode_id_t id) -> ChfsNullResult {
     return ChfsNullResult(set_res.unwrap_error());
   }
 
-  // 2. Clear the inode bitmap.
+  // Clear the inode bitmap.
+  auto clear_res = this->free_inode_bitmap(id);
+  if (clear_res.is_err()) {
+    return ChfsNullResult(clear_res.unwrap_error());
+  }
+
+  return KNullOk;
+}
+
+auto InodeManager::free_inode_bitmap(inode_id_t id) -> ChfsNullResult {
+
+  // find which bitmap block
+  auto inode_id = LOGIC_2_RAW(id);
   auto block_size_bit = bm->block_size() * KBitsPerByte;
   auto bitmap_block_id = 1 + n_table_blocks + inode_id / block_size_bit;
   auto bitmap_block_off = inode_id % block_size_bit;
-  auto create_res = BlockIterator::create(this->bm.get(), bitmap_block_id,
-                                          bitmap_block_id + 1);
-  if (create_res.is_err()) {
-    return ChfsNullResult(create_res.unwrap_error());
+
+  // get the bitmap block
+  auto block_size = bm->block_size();
+  u8* buffer = new u8[block_size];
+  auto read_res = bm->read_block(bitmap_block_id, buffer);
+  if (read_res.is_err()) {
+    delete[] buffer;
+    return ChfsNullResult(read_res.unwrap_error());
   }
-  auto bitmap_ptr = create_res.unwrap().unsafe_get_value_ptr<u8>();
-  Bitmap bitmap(bitmap_ptr, bm->block_size());
+
+  // clear the bit
+  Bitmap bitmap(buffer, block_size);
   bitmap.clear(bitmap_block_off);
 
+  // write back the bitmap block
+  auto write_res = bm->write_block(bitmap_block_id, buffer);
+  if (write_res.is_err()) {
+    delete[] buffer;
+    return ChfsNullResult(write_res.unwrap_error());
+  }
+
+  delete[] buffer;
   return KNullOk;
 }
 

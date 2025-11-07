@@ -248,6 +248,7 @@ private:
   std::mutex inode_mutex_;
   std::mutex mkinode_mutex_;
   auto read_inode_block(inode_id_t id, u8 *buffer) -> bool;
+  auto write_inode_block(inode_id_t id, u8 *buffer) -> bool;
 };
 
 } // namespace chfs

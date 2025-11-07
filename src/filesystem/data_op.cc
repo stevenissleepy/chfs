@@ -6,14 +6,14 @@ namespace chfs {
 
 auto FileOperation::alloc_inode(InodeType type) -> ChfsResult<inode_id_t> {
 
-  // 1. Allocate a block for the inode.
+  // Allocate a block for the inode.
   auto block_res = this->block_allocator_->allocate();
   if (block_res.is_err()) {
     return ChfsResult<inode_id_t>(block_res.unwrap_error());
   }
   auto bid = block_res.unwrap();
 
-  // 2. Allocate an inode.
+  //  Allocate an inode.
   auto inode_res = this->inode_manager_->allocate_inode(type, bid);
   if (inode_res.is_err()) {
     return ChfsResult<inode_id_t>(inode_res.unwrap_error());

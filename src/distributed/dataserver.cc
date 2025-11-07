@@ -62,6 +62,9 @@ auto DataServer::initialize(std::string const &data_path) {
   server_->bind("free_block", [this](block_id_t block_id) {
     return this->free_block(block_id);
   });
+  server_->bind("get_block_version", [this](block_id_t block_id) {
+    return this->get_block_version(block_id);
+  });
 
   // Launch the rpc server to listen for requests
   server_->run(true, num_worker_threads);
@@ -82,30 +85,16 @@ DataServer::~DataServer() { server_.reset(); }
 
 auto DataServer::read_data(block_id_t block_id, usize offset, usize len,
                            version_t version) -> std::vector<u8> {
-
-  // read the version of the block first
-  auto block_size = block_allocator_->bm->block_size();
-  auto buffer = new u8[block_size];
-  auto read_res = block_allocator_->bm->read_block(1, buffer);
-  if (read_res.is_err()) {
-    delete[] buffer;
-    return {};
-  }
-
   // validate the version
-  auto get_res = get_block_version(block_id);
-  if (get_res.is_err()) {
-    delete[] buffer;
-    return {};
-  }
-  auto block_version = get_res.unwrap();
+  auto block_version = get_block_version(block_id);
   if (block_version != version) {
-    delete[] buffer;
     return {};
   }
 
   // read the actual data
-  read_res = block_allocator_->bm->read_block(block_id, buffer);
+  auto block_size = block_allocator_->bm->block_size();
+  auto buffer = new u8[block_size];
+  auto read_res = block_allocator_->bm->read_block(block_id, buffer);
   if (read_res.is_err()) {
     delete[] buffer;
     return {};
@@ -137,12 +126,11 @@ auto DataServer::alloc_block() -> std::pair<block_id_t, version_t> {
   auto block_id = alloc_res.unwrap();
 
   // get the version info
-  auto get_res = get_block_version(block_id);
-  if (get_res.is_err()) {
+  auto block_version = get_block_version(block_id);
+  if (block_version == -1) {
     return {};
   }
-  auto block_version = get_res.unwrap();
-  
+
   // update the version info
   block_version += 1;
   auto update_res = update_block_version(block_id, block_version);
@@ -155,11 +143,10 @@ auto DataServer::alloc_block() -> std::pair<block_id_t, version_t> {
 
 auto DataServer::free_block(block_id_t block_id) -> bool {
   // read the version info
-  auto get_res = get_block_version(block_id);
-  if (get_res.is_err()) {
+  auto block_version = get_block_version(block_id);
+  if (block_version == -1) {
     return false;
   }
-  auto block_version = get_res.unwrap();
 
   // delete the block from allocator
   auto free_res = block_allocator_->deallocate(block_id);
@@ -178,7 +165,7 @@ auto DataServer::free_block(block_id_t block_id) -> bool {
 }
 
 auto DataServer::get_block_version(block_id_t block_id)
-    -> ChfsResult<version_t> {
+    -> version_t {
   auto bm = block_allocator_->bm;
   auto block_size = bm->block_size();
   const usize ver_entry_sz = sizeof(version_t);
@@ -193,7 +180,7 @@ auto DataServer::get_block_version(block_id_t block_id)
   std::vector<u8> buf(block_size);
   auto read_res = bm->read_block(ver_blk_id, buf.data());
   if (read_res.is_err()) {
-    return ChfsResult<version_t>(read_res.unwrap_error());
+    return -1;
   }
 
   // 从 block 中按 offset 安全读取 version
@@ -201,7 +188,7 @@ auto DataServer::get_block_version(block_id_t block_id)
   usize inner_idx = idx % ver_per_block;
   std::memcpy(&version, buf.data() + inner_idx * ver_entry_sz, ver_entry_sz);
 
-  return ChfsResult<version_t>(version);
+  return version;
 }
 
 auto DataServer::update_block_version(block_id_t block_id, version_t version)

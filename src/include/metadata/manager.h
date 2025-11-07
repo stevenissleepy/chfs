@@ -135,6 +135,8 @@ private:
    */
   auto read_inode(inode_id_t id, std::vector<u8> &buffer)
       -> ChfsResult<block_id_t>;
+
+  auto free_inode_bitmap(inode_id_t id) -> ChfsNullResult;
 };
 
 } // namespace chfs

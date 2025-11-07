@@ -139,6 +139,26 @@ auto MetadataServer::read_inode_block(inode_id_t id, u8 *buffer) -> bool {
   return true;
 }
 
+auto MetadataServer::write_inode_block(inode_id_t id, u8 *buffer) -> bool {
+  // get the inode block id
+  auto get_res = operation_->inode_manager_->get(id);
+  if (get_res.is_err()) {
+    return false;
+  }
+  auto block_id = get_res.unwrap();
+  if (block_id == KInvalidBlockID) {
+    return false;
+  }
+
+  // write the inode block
+  auto write_res = operation_->block_manager_->write_block(block_id, buffer);
+  if (write_res.is_err()) {
+    return false;
+  }
+
+  return true;
+}
+
 auto MetadataServer::mknode(u8 type, inode_id_t parent, const std::string &name)
     -> inode_id_t {
 
@@ -244,15 +264,13 @@ auto MetadataServer::get_block_map(inode_id_t id) -> std::vector<BlockInfo> {
     }
 
     auto cli = clients_[mac_id];
-    auto response = cli->call("read_data", 1, block_id * sizeof(version_t),
-                              sizeof(version_t), 0);
+    auto response = cli->call("get_block_version", block_id);
     if (response.is_err()) {
       break;
     }
 
-    auto data = response.unwrap()->as<std::vector<u8>>();
-    auto version_ptr = reinterpret_cast<version_t *>(data.data());
-    block_map.push_back(BlockInfo(inode_ptr->blocks[i], mac_id, *version_ptr));
+    auto version = response.unwrap()->as<version_t>();
+    block_map.push_back(BlockInfo(inode_ptr->blocks[i], mac_id, version));
   }
 
   delete[] buffer;
@@ -299,11 +317,11 @@ auto MetadataServer::allocate_block(inode_id_t id) -> BlockInfo {
   auto [block_id, version] =
       response.unwrap()->as<std::pair<chfs::block_id_t, chfs::version_t>>();
 
-  // update the inode block table
+  // update the inode block
   inode_ptr->blocks[idx] = block_id;
   inode_ptr->blocks[idx + 1] = mac_id;
-  auto write_res = operation_->block_manager_->write_block(block_id, buffer);
-  if (write_res.is_err()) {
+  auto write_res = write_inode_block(id, buffer);
+  if (!write_res) {
     delete[] buffer;
     return BlockInfo(KInvalidBlockID, 0, 0);
   }

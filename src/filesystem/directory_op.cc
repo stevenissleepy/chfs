@@ -117,8 +117,8 @@ auto FileOperation::lookup(inode_id_t id, const char *name)
 
 auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
     -> ChfsResult<inode_id_t> {
-  // 1. Check if `name` already exists in the parent.
-  //    If already exist, return ErrorType::AlreadyExist.
+
+  // Check if `name` already exists in the parent.
   auto lookup_res = this->lookup(id, name);
   if (lookup_res.is_err() && lookup_res.unwrap_error() != ErrorType::NotExist) {
     return ChfsResult<inode_id_t>(lookup_res.unwrap_error());
@@ -127,7 +127,7 @@ auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
     return ChfsResult<inode_id_t>(ErrorType::AlreadyExist);
   }
 
-  // 2. Create the new inode.
+  // Create the new inode.
   auto alloc_res = this->alloc_inode(type);
   if (alloc_res.is_err()) {
     return ChfsResult<inode_id_t>(alloc_res.unwrap_error());
