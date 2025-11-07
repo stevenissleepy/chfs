@@ -280,10 +280,10 @@ auto MetadataServer::get_block_map(inode_id_t id) -> std::vector<BlockInfo> {
 auto MetadataServer::allocate_block(inode_id_t id) -> BlockInfo {
 
   std::lock_guard<std::mutex> lock(inode_mutex_);
+  
+  // read the inode block
   auto block_size = operation_->block_manager_->block_size();
   u8 *buffer = new u8[block_size];
-
-  // read the inode block
   if (!read_inode_block(id, buffer)) {
     delete[] buffer;
     return BlockInfo(KInvalidBlockID, 0, 0);
@@ -338,8 +338,9 @@ auto MetadataServer::free_block(inode_id_t id, block_id_t block_id,
     return false;
   }
 
-  // read the inode block
   std::lock_guard<std::mutex> lock(inode_mutex_);
+
+  // read the inode block
   auto block_size = operation_->block_manager_->block_size();
   u8 *buffer = new u8[block_size];
   if (!read_inode_block(id, buffer)) {
@@ -367,7 +368,7 @@ auto MetadataServer::free_block(inode_id_t id, block_id_t block_id,
   // free the block in data server
   auto client = clients_.at(machine_id);
   auto response = client->call("free_block", block_id);
-  if (response.is_err() || response.unwrap()->as<bool>()) {
+  if (response.is_err() || response.unwrap()->as<bool>() == false) {
     delete[] buffer;
     return false;
   }
@@ -381,8 +382,8 @@ auto MetadataServer::free_block(inode_id_t id, block_id_t block_id,
   }
   inode_ptr->blocks[j] = KInvalidBlockID;
   inode_ptr->blocks[j + 1] = KInvalidBlockID;
-  auto write_res = operation_->block_manager_->write_block(block_id, buffer);
-  if (write_res.is_err()) {
+  auto write_res = write_inode_block(id, buffer);
+  if (!write_res) {
     delete[] buffer;
     return false;
   }
