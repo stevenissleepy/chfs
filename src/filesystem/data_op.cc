@@ -260,25 +260,21 @@ err_ret:
 auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
   auto error_code = ErrorType::DONE;
   std::vector<u8> content;
-
-  const auto block_size = this->block_manager_->block_size();
-
-  // 1. read the inode
-  std::vector<u8> inode(block_size);
-  std::vector<u8> indirect_block(0);
-  indirect_block.reserve(block_size);
-
-  auto inode_p = reinterpret_cast<Inode *>(inode.data());
   u64 file_sz = 0;
   u64 read_sz = 0;
   block_id_t bid = 0;
+  Inode* inode_p = nullptr;
 
-  auto inode_res = this->inode_manager_->read_inode(id, inode);
-  if (inode_res.is_err()) {
-    error_code = inode_res.unwrap_error();
-    // I know goto is bad, but we have no choice
+  // 1. read the inode
+  const auto block_size = this->block_manager_->block_size();
+  std::vector<u8> indirect_block(block_size);
+  std::vector<u8> buffer(block_size);
+  auto read_res = this->inode_manager_->read_inode(id, buffer);
+  if (read_res.is_err()) {
+    error_code = read_res.unwrap_error();
     goto err_ret;
   }
+  inode_p = reinterpret_cast<Inode *>(buffer.data());
 
   file_sz = inode_p->get_size();
   content.reserve(file_sz);

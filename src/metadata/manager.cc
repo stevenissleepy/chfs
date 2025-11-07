@@ -223,20 +223,23 @@ auto InodeManager::read_inode(inode_id_t id, std::vector<u8> &buffer)
     return ChfsResult<block_id_t>(ErrorType::INVALID_ARG);
   }
 
-  auto block_id = this->get(id);
-  if (block_id.is_err()) {
-    return ChfsResult<block_id_t>(block_id.unwrap_error());
+  // get inode block id
+  auto get_res = this->get(id);
+  if (get_res.is_err()) {
+    return ChfsResult<block_id_t>(get_res.unwrap_error());
   }
-
-  if (block_id.unwrap() == KInvalidBlockID) {
+  auto block_id = get_res.unwrap();
+  if (block_id == KInvalidBlockID) {
     return ChfsResult<block_id_t>(ErrorType::INVALID_ARG);
   }
 
-  auto res = bm->read_block(block_id.unwrap(), buffer.data());
-  if (res.is_err()) {
-    return ChfsResult<block_id_t>(res.unwrap_error());
+  // read inode block
+  auto read_res = bm->read_block(block_id, buffer.data());
+  if (read_res.is_err()) {
+    return ChfsResult<block_id_t>(read_res.unwrap_error());
   }
-  return ChfsResult<block_id_t>(block_id.unwrap());
+  
+  return ChfsResult<block_id_t>(block_id);
 }
 
 auto InodeManager::free_inode(inode_id_t id) -> ChfsNullResult {
