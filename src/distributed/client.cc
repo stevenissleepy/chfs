@@ -87,10 +87,6 @@ auto ChfsClient::readdir(inode_id_t id)
   // parse the result
   auto entries =
       res.unwrap()->as<std::vector<std::pair<std::string, inode_id_t>>>();
-  if (entries.empty()) {
-    return ChfsResult<std::vector<std::pair<std::string, inode_id_t>>>(
-        ErrorType::INVALID);
-  }
   return ChfsResult<std::vector<std::pair<std::string, inode_id_t>>>(entries);
 }
 
@@ -123,9 +119,6 @@ auto ChfsClient::read_file(inode_id_t id, usize offset, usize size)
     return ChfsResult<std::vector<u8>>(get_res.unwrap_error());
   }
   auto blockmaps = get_res.unwrap();
-  if (blockmaps.empty()) {
-    return ChfsResult<std::vector<u8>>(ErrorType::INVALID);
-  }
 
   // read the data from data servers
   std::vector<u8> data;

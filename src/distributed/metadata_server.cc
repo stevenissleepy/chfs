@@ -205,7 +205,7 @@ auto MetadataServer::unlink(inode_id_t parent, const std::string &name)
   for (const auto &[block_id, client_mac, version] : block_map) {
     auto client = clients_.at(client_mac);
     auto response = client->call("free_block", block_id);
-    if (response.is_err() || response.unwrap()->as<bool>()) {
+    if (response.is_err() || !response.unwrap()->as<bool>()) {
       return false;
     }
   }
@@ -280,7 +280,7 @@ auto MetadataServer::get_block_map(inode_id_t id) -> std::vector<BlockInfo> {
 auto MetadataServer::allocate_block(inode_id_t id) -> BlockInfo {
 
   std::lock_guard<std::mutex> lock(inode_mutex_);
-  
+
   // read the inode block
   auto block_size = operation_->block_manager_->block_size();
   u8 *buffer = new u8[block_size];
@@ -320,6 +320,9 @@ auto MetadataServer::allocate_block(inode_id_t id) -> BlockInfo {
   // update the inode block
   inode_ptr->blocks[idx] = block_id;
   inode_ptr->blocks[idx + 1] = mac_id;
+  inode_ptr->set_size(
+      std::max(inode_ptr->get_size(),
+               static_cast<u64>(idx / 2 + 1) * static_cast<u64>(block_size)));
   auto write_res = write_inode_block(id, buffer);
   if (!write_res) {
     delete[] buffer;
