@@ -1,4 +1,4 @@
-# Lab 4
+# Hands-on 4
 
 **Hand out: Dec 2, 2025**
 
