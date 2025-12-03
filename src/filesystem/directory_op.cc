@@ -21,7 +21,6 @@ auto inode_id_to_string(inode_id_t id) -> std::string {
   return ss.str();
 }
 
-// {Your code here}
 auto dir_list_to_string(const std::list<DirectoryEntry> &entries)
     -> std::string {
   std::ostringstream oss;
@@ -36,83 +35,153 @@ auto dir_list_to_string(const std::list<DirectoryEntry> &entries)
   return oss.str();
 }
 
-// {Your code here}
 auto append_to_directory(std::string src, std::string filename, inode_id_t id)
     -> std::string {
+  if (!src.empty() && src.back() != '/') {
+    src += '/';
+  }
+  src += filename + ':' + inode_id_to_string(id);
 
-  // TODO: Implement this function.
-  //       Append the new directory entry to `src`.
-  UNIMPLEMENTED();
-  
   return src;
 }
 
-// {Your code here}
 void parse_directory(std::string &src, std::list<DirectoryEntry> &list) {
+  if (src.empty()) {
+    return;
+  }
 
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  std::stringstream ss(src);
+  std::string entry_str;
 
+  while (std::getline(ss, entry_str, '/')) {
+    if (entry_str.empty()) {
+      continue;
+    }
+
+    size_t colon_pos = entry_str.find(':');
+    if (colon_pos == std::string::npos) {
+      continue;
+    }
+
+    std::string name = entry_str.substr(0, colon_pos);
+    std::string id_str = entry_str.substr(colon_pos + 1);
+    if (!name.empty() && !id_str.empty()) {
+      list.push_back({name, string_to_inode_id(id_str)});
+    }
+  }
 }
 
-// {Your code here}
 auto rm_from_directory(std::string src, std::string filename) -> std::string {
+  std::list<DirectoryEntry> entries;
+  parse_directory(src, entries);
 
-  auto res = std::string("");
+  entries.remove_if([&filename](const DirectoryEntry &entry) {
+    return entry.name == filename;
+  });
 
-  // TODO: Implement this function.
-  //       Remove the directory entry from `src`.
-  UNIMPLEMENTED();
-
-  return res;
+  return dir_list_to_string(entries);
 }
 
-/**
- * { Your implementation here }
- */
 auto read_directory(FileOperation *fs, inode_id_t id,
                     std::list<DirectoryEntry> &list) -> ChfsNullResult {
-  
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  auto read_res = fs->read_file(id);
+  if (read_res.is_err()) {
+    return ChfsNullResult(read_res.unwrap_error());
+  }
+
+  auto data = read_res.unwrap();
+  std::string content(data.begin(), data.end());
+  parse_directory(content, list);
 
   return KNullOk;
 }
 
-// {Your code here}
 auto FileOperation::lookup(inode_id_t id, const char *name)
     -> ChfsResult<inode_id_t> {
-  std::list<DirectoryEntry> list;
+  std::list<DirectoryEntry> entries;
 
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  auto read_res = read_directory(this, id, entries);
+  if (read_res.is_err()) {
+    return ChfsResult<inode_id_t>(read_res.unwrap_error());
+  }
+
+  std::string target_name(name);
+  for (const auto &entry : entries) {
+    if (entry.name == target_name) {
+      return ChfsResult<inode_id_t>(entry.id);
+    }
+  }
 
   return ChfsResult<inode_id_t>(ErrorType::NotExist);
 }
 
-// {Your code here}
 auto FileOperation::mk_helper(inode_id_t id, const char *name, InodeType type)
     -> ChfsResult<inode_id_t> {
 
-  // TODO:
-  // 1. Check if `name` already exists in the parent.
-  //    If already exist, return ErrorType::AlreadyExist.
-  // 2. Create the new inode.
-  // 3. Append the new entry to the parent directory.
-  UNIMPLEMENTED();
+  // Check if `name` already exists in the parent.
+  auto lookup_res = this->lookup(id, name);
+  if (lookup_res.is_err() && lookup_res.unwrap_error() != ErrorType::NotExist) {
+    return ChfsResult<inode_id_t>(lookup_res.unwrap_error());
+  }
+  if (lookup_res.is_ok()) {
+    return ChfsResult<inode_id_t>(ErrorType::AlreadyExist);
+  }
 
-  return ChfsResult<inode_id_t>(static_cast<inode_id_t>(0));
+  // Create the new inode.
+  auto alloc_res = this->alloc_inode(type);
+  if (alloc_res.is_err()) {
+    return ChfsResult<inode_id_t>(alloc_res.unwrap_error());
+  }
+  auto new_inode_id = alloc_res.unwrap();
+
+  // 3. Append the new entry to the parent directory.
+  std::list<DirectoryEntry> entries;
+  auto read_res = read_directory(this, id, entries);
+  if (read_res.is_err()) {
+    return ChfsResult<inode_id_t>(read_res.unwrap_error());
+  }
+
+  auto new_dir = dir_list_to_string(entries);
+  new_dir = append_to_directory(new_dir, std::string(name), new_inode_id);
+  auto new_dir_vec = std::vector<u8>(new_dir.begin(), new_dir.end());
+  auto write_res = this->write_file(id, new_dir_vec);
+  if (write_res.is_err()) {
+    return ChfsResult<inode_id_t>(write_res.unwrap_error());
+  }
+
+  return ChfsResult<inode_id_t>(new_inode_id);
 }
 
-// {Your code here}
 auto FileOperation::unlink(inode_id_t parent, const char *name)
     -> ChfsNullResult {
 
-  // TODO: 
-  // 1. Remove the file, you can use the function `remove_file`
-  // 2. Remove the entry from the directory.
-  UNIMPLEMENTED();
-  
+  // Remove the file, you can use the function `remove_file`
+  auto lookup_result = lookup(parent, name);
+  if (lookup_result.is_err()) {
+    return ChfsNullResult(lookup_result.unwrap_error());
+  }
+  remove_file(lookup_result.unwrap());
+
+  // Remove the entry from the directory.
+  std::list<DirectoryEntry> entries;
+  auto read_parent_result = read_directory(this, parent, entries);
+  if (read_parent_result.is_err()) {
+    std::cout << "ERROR: "
+              << static_cast<int>(read_parent_result.unwrap_error()) << "  "
+              << __LINE__ << std::endl;
+    return ChfsNullResult(read_parent_result.unwrap_error());
+  }
+  auto previous_dir = dir_list_to_string(entries);
+  auto new_dir = rm_from_directory(previous_dir, name);
+  auto new_dir_bin = std::vector<u8>(new_dir.begin(), new_dir.end());
+  auto write_parent_result = write_file(parent, new_dir_bin);
+  if (write_parent_result.is_err()) {
+    std::cout << "ERROR: "
+              << static_cast<int>(read_parent_result.unwrap_error()) << "  "
+              << __LINE__ << std::endl;
+    return ChfsNullResult(write_parent_result.unwrap_error());
+  }
+
   return KNullOk;
 }
 

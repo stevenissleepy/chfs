@@ -119,6 +119,11 @@ public:
 private:
   std::unique_ptr<RpcServer> server_;
   std::shared_ptr<BlockAllocator> block_allocator_;
+
+  block_id_t first_data_block_id;
+  block_id_t first_version_block_id;
+  auto get_block_version(block_id_t block_id) -> version_t;
+  auto update_block_version(block_id_t block_id, version_t version) -> ChfsNullResult;
 };
 
 } // namespace chfs

@@ -119,74 +119,317 @@ MetadataServer::MetadataServer(std::string const &address, u16 port,
   }
 }
 
-// {Your code here}
+auto MetadataServer::read_inode_block(inode_id_t id, u8 *buffer) -> bool {
+  // get the inode block id
+  auto get_res = operation_->inode_manager_->get(id);
+  if (get_res.is_err()) {
+    return false;
+  }
+  auto block_id = get_res.unwrap();
+  if (block_id == KInvalidBlockID) {
+    return false;
+  }
+
+  // read the inode block
+  auto read_res = operation_->block_manager_->read_block(block_id, buffer);
+  if (read_res.is_err()) {
+    return false;
+  }
+
+  return true;
+}
+
+auto MetadataServer::write_inode_block(inode_id_t id, u8 *buffer) -> bool {
+  // get the inode block id
+  auto get_res = operation_->inode_manager_->get(id);
+  if (get_res.is_err()) {
+    return false;
+  }
+  auto block_id = get_res.unwrap();
+  if (block_id == KInvalidBlockID) {
+    return false;
+  }
+
+  // write the inode block
+  auto write_res = operation_->block_manager_->write_block(block_id, buffer);
+  if (write_res.is_err()) {
+    return false;
+  }
+
+  return true;
+}
+
 auto MetadataServer::mknode(u8 type, inode_id_t parent, const std::string &name)
     -> inode_id_t {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
 
-  return 0;
+  // directory type
+  if (type == DirectoryType) {
+    std::lock_guard<std::mutex> lock(inode_mutex_);
+    auto create_res = operation_->mkdir(parent, name.data());
+    if (create_res.is_err()) {
+      return KInvalidInodeID;
+    }
+
+    if (may_failed_) {
+      return KInvalidBlockID;
+    }
+
+    return create_res.unwrap();
+  }
+
+  // regular file type
+  if (type == RegularFileType) {
+    std::lock_guard<std::mutex> lock(inode_mutex_);
+    auto create_res = operation_->mkfile(parent, name.data());
+    if (create_res.is_err()) {
+      return KInvalidInodeID;
+    }
+
+    return create_res.unwrap();
+  }
+
+  return KInvalidInodeID;
 }
 
-// {Your code here}
 auto MetadataServer::unlink(inode_id_t parent, const std::string &name)
     -> bool {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  // lookup the inode
+  std::lock_guard<std::mutex> lock(inode_mutex_);
+  auto inode_id = this->lookup(parent, name.data());
+  if (inode_id == KInvalidInodeID) {
+    return false;
+  }
 
-  return false;
+  // free the blocks by rpc
+  auto block_map = get_block_map(inode_id);
+  for (const auto &[block_id, client_mac, version] : block_map) {
+    auto client = clients_.at(client_mac);
+    auto response = client->call("free_block", block_id);
+    if (response.is_err() || !response.unwrap()->as<bool>()) {
+      return false;
+    }
+  }
+
+  // remove the inode in metadata server
+  this->operation_->unlink(parent, name.data());
+
+  // this->operation_->inode_manager_->free_inode(inode_id);
+
+  // // remove the entry in parent directory
+  // std::list<DirectoryEntry> entries;
+  // auto read_res = chfs::read_directory(this->operation_.get(), parent,
+  // entries); if (read_res.is_err()) {
+  //   return false;
+  // }
+  // auto previous_dir = chfs::dir_list_to_string(entries);
+  // auto new_dir = chfs::rm_from_directory(previous_dir, name);
+  // auto new_dir_bin = std::vector<u8>(new_dir.begin(), new_dir.end());
+  // auto write_res = this->operation_->write_file(parent, new_dir_bin);
+  // if (write_res.is_err()) {
+  //   return false;
+  // }
+
+  return true;
 }
 
-// {Your code here}
 auto MetadataServer::lookup(inode_id_t parent, const std::string &name)
     -> inode_id_t {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
 
-  return 0;
+  auto lookup_res = operation_->lookup(parent, name.data());
+  if (lookup_res.is_err()) {
+    return KInvalidInodeID;
+  }
+
+  return lookup_res.unwrap();
 }
 
-// {Your code here}
 auto MetadataServer::get_block_map(inode_id_t id) -> std::vector<BlockInfo> {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
 
-  return {};
+  // read the inode block
+  auto block_size = operation_->block_manager_->block_size();
+  u8 *buffer = new u8[block_size];
+  if (!read_inode_block(id, buffer)) {
+    delete[] buffer;
+    return {};
+  }
+  auto inode_ptr = reinterpret_cast<Inode *>(buffer);
+
+  // get the block map
+  std::vector<BlockInfo> block_map;
+  for (uint i = 0; i < inode_ptr->get_nblocks(); i = i + 2) {
+    auto block_id = inode_ptr->blocks[i];
+    auto mac_id = inode_ptr->blocks[i + 1];
+    if (block_id == KInvalidBlockID) {
+      break;
+    }
+
+    auto cli = clients_[mac_id];
+    auto response = cli->call("get_block_version", block_id);
+    if (response.is_err()) {
+      break;
+    }
+
+    auto version = response.unwrap()->as<version_t>();
+    block_map.push_back(BlockInfo(inode_ptr->blocks[i], mac_id, version));
+  }
+
+  delete[] buffer;
+  return block_map;
 }
 
-// {Your code here}
 auto MetadataServer::allocate_block(inode_id_t id) -> BlockInfo {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
 
-  return {};
+  std::lock_guard<std::mutex> lock(inode_mutex_);
+
+  // read the inode block
+  auto block_size = operation_->block_manager_->block_size();
+  u8 *buffer = new u8[block_size];
+  if (!read_inode_block(id, buffer)) {
+    delete[] buffer;
+    return BlockInfo(KInvalidBlockID, 0, 0);
+  }
+  auto inode_ptr = reinterpret_cast<Inode *>(buffer);
+
+  // find the position to store the new block id
+  usize idx = 0;
+  auto nblocks = inode_ptr->get_nblocks();
+  while (idx < nblocks && inode_ptr->blocks[idx] != KInvalidBlockID)
+    idx += 2;
+  if (idx + 1 >= nblocks) {
+    delete[] buffer;
+    return BlockInfo(KInvalidBlockID, 0, 0);
+  }
+
+  // randomly select a data server
+  std::vector<mac_id_t> mac_ids;
+  for (const auto &p : clients_)
+    mac_ids.push_back(p.first);
+  auto rand_num = generator.rand(0, mac_ids.size() - 1);
+  auto mac_id = mac_ids[rand_num];
+
+  // allocate a new block on the selected data server
+  auto client = clients_.at(mac_id);
+  auto response = client->call("alloc_block");
+  if (response.is_err()) {
+    delete[] buffer;
+    return BlockInfo(KInvalidBlockID, 0, 0);
+  }
+  auto [block_id, version] =
+      response.unwrap()->as<std::pair<chfs::block_id_t, chfs::version_t>>();
+
+  // update the inode block
+  inode_ptr->blocks[idx] = block_id;
+  inode_ptr->blocks[idx + 1] = mac_id;
+  inode_ptr->set_size(
+      std::max(inode_ptr->get_size(),
+               static_cast<u64>(idx / 2 + 1) * static_cast<u64>(block_size)));
+  auto write_res = write_inode_block(id, buffer);
+  if (!write_res) {
+    delete[] buffer;
+    return BlockInfo(KInvalidBlockID, 0, 0);
+  }
+
+  delete[] buffer;
+  return BlockInfo(block_id, mac_id, version);
 }
 
-// {Your code here}
 auto MetadataServer::free_block(inode_id_t id, block_id_t block_id,
                                 mac_id_t machine_id) -> bool {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  // check if the parameters are valid
+  if (id > operation_->inode_manager_->get_max_inode_supported() ||
+      block_id == KInvalidBlockID) {
+    return false;
+  }
 
-  return false;
+  std::lock_guard<std::mutex> lock(inode_mutex_);
+
+  // read the inode block
+  auto block_size = operation_->block_manager_->block_size();
+  u8 *buffer = new u8[block_size];
+  if (!read_inode_block(id, buffer)) {
+    delete[] buffer;
+    return false;
+  }
+  auto inode_ptr = reinterpret_cast<Inode *>(buffer);
+
+  // find the block in inode
+  usize idx = 0;
+  auto nblocks = inode_ptr->get_nblocks();
+  while (idx < nblocks && inode_ptr->blocks[idx] != KInvalidBlockID) {
+    if (inode_ptr->blocks[idx] == block_id &&
+        inode_ptr->blocks[idx + 1] == machine_id) {
+      break;
+    }
+    idx += 2;
+  }
+  if (inode_ptr->blocks[idx] != block_id ||
+      inode_ptr->blocks[idx + 1] != machine_id) {
+    delete[] buffer;
+    return false;
+  }
+
+  // free the block in data server
+  auto client = clients_.at(machine_id);
+  auto response = client->call("free_block", block_id);
+  if (response.is_err() || response.unwrap()->as<bool>() == false) {
+    delete[] buffer;
+    return false;
+  }
+
+  // remove the block from inode block table
+  usize j = idx;
+  while (j + 2 < nblocks && inode_ptr->blocks[j + 2] != KInvalidBlockID) {
+    inode_ptr->blocks[j] = inode_ptr->blocks[j + 2];
+    inode_ptr->blocks[j + 1] = inode_ptr->blocks[j + 3];
+    j += 2;
+  }
+  inode_ptr->blocks[j] = KInvalidBlockID;
+  inode_ptr->blocks[j + 1] = KInvalidBlockID;
+  auto write_res = write_inode_block(id, buffer);
+  if (!write_res) {
+    delete[] buffer;
+    return false;
+  }
+
+  delete[] buffer;
+  return true;
 }
 
-// {Your code here}
 auto MetadataServer::readdir(inode_id_t node)
     -> std::vector<std::pair<std::string, inode_id_t>> {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
+  // Read the directory entries
+  std::list<DirectoryEntry> entries;
+  auto read_res = chfs::read_directory(this->operation_.get(), node, entries);
+  if (read_res.is_err()) {
+    return {};
+  }
 
-  return {};
+  // Convert to vector of pairs
+  std::vector<std::pair<std::string, inode_id_t>> result;
+  for (const auto &entry : entries) {
+    result.emplace_back(entry.name, entry.id);
+  }
+
+  return result;
 }
 
-// {Your code here}
 auto MetadataServer::get_type_attr(inode_id_t id)
     -> std::tuple<u64, u64, u64, u64, u8> {
-  // TODO: Implement this function.
-  UNIMPLEMENTED();
 
-  return {};
+  // read the inode block
+  auto block_size = operation_->block_manager_->block_size();
+  u8 *buffer = new u8[block_size];
+  if (!read_inode_block(id, buffer)) {
+    delete[] buffer;
+    return {};
+  }
+  auto inode_ptr = reinterpret_cast<Inode *>(buffer);
+
+  // get the type and attributes
+  auto type = static_cast<u8>(inode_ptr->get_type());
+  auto attr = inode_ptr->get_attr();
+  delete[] buffer;
+  return {attr.size, attr.atime, attr.mtime, attr.ctime, type};
 }
 
 auto MetadataServer::reg_server(const std::string &address, u16 port,
