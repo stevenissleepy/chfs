@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdarg.h>
 #include <thread>
 #include <unistd.h>
@@ -14,6 +15,7 @@
 #include "block/manager.h"
 #include "librpc/client.h"
 #include "librpc/server.h"
+#include "rsm/raft/constant.h"
 #include "rsm/raft/log.h"
 #include "rsm/raft/protocol.h"
 #include "rsm/state_machine.h"
@@ -143,15 +145,20 @@ private:
   std::unique_ptr<std::thread> background_commit;
   std::unique_ptr<std::thread> background_apply;
 
-  /* Lab3: Your code here
-     >> Define any variable or helper function that is necessary. */
+  int voted_for;
+  int last_log_index;
+  int last_log_term;
+  std::chrono::steady_clock::time_point last_rpc_time;
+  int votes_received;
 };
 
 template <typename StateMachine, typename Command>
 RaftNode<StateMachine, Command>::RaftNode(int node_id,
                                           std::vector<RaftNodeConfig> configs)
     : network_stat(true), node_configs(configs), my_id(node_id), stopped(true),
-      role(RaftRole::Follower), current_term(0), leader_id(-1) {
+      role(RaftRole::Follower), current_term(0), leader_id(-1), voted_for(-1),
+      last_log_index(0), last_log_term(0),
+      last_rpc_time(std::chrono::steady_clock::now()), votes_received(0) {
   auto my_config = node_configs[my_id];
 
   /* launch RPC server */
@@ -207,10 +214,23 @@ RaftNode<StateMachine, Command>::~RaftNode() {
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::start() -> int {
-  /* Lab3: Your code here
-     >> You may refer to test files in order to get a better understanding of
-     these interfaces. */
 
+  stopped.store(false);
+
+  // initialize thread pool
+  thread_pool = std::make_unique<ThreadPool>(node_configs.size());
+
+  // create rpc clients
+  {
+    std::unique_lock<std::mutex> lock(clients_mtx);
+    for (const auto &cfg : node_configs) {
+      auto client =
+          std::make_unique<RpcClient>(cfg.ip_address, cfg.port, true);
+      rpc_clients_map[cfg.node_id] = std::move(client);
+    }
+  }
+
+  // start background threads
   background_election =
       std::make_unique<std::thread>(&RaftNode::run_background_election, this);
   background_ping =
@@ -225,14 +245,28 @@ auto RaftNode<StateMachine, Command>::start() -> int {
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::stop() -> int {
-  /* Lab3: Your code here */
+  stopped.store(true);
+
+  // wait for background threads to finish
+  if (background_election && background_election->joinable()) {
+    background_election->join();
+  }
+  if (background_ping && background_ping->joinable()) {
+    background_ping->join();
+  }
+  if (background_commit && background_commit->joinable()) {
+    background_commit->join();
+  }
+  if (background_apply && background_apply->joinable()) {
+    background_apply->join();
+  }
+
   return 0;
 }
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::is_leader() -> std::tuple<bool, int> {
-  /* Lab3: Your code here */
-  return std::make_tuple(false, -1);
+  return std::make_tuple(role == RaftRole::Leader, current_term);
 }
 
 template <typename StateMachine, typename Command>
@@ -269,31 +303,127 @@ auto RaftNode<StateMachine, Command>::get_snapshot() -> std::vector<u8> {
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::request_vote(RequestVoteArgs args)
     -> RequestVoteReply {
-  /* Lab3: Your code here */
-  return RequestVoteReply();
+  std::unique_lock<std::mutex> lock(mtx);
+
+  RequestVoteReply reply;
+  reply.term = current_term;
+  reply.vote_granted = false;
+
+  // reply false if candidate's term < my term
+  if (args.term < current_term) {
+    return reply;
+  }
+
+  // if candidate's term > my term,
+  // update current term and convert to follower
+  if (args.term > current_term) {
+    current_term = args.term;
+    role = RaftRole::Follower;
+    leader_id = -1;
+    voted_for = -1;
+  }
+
+  // require candidate's log is at least as up-to-date as my log
+  bool log_up_to_date = (args.last_log_term > last_log_term) ||
+                        (args.last_log_term == last_log_term &&
+                         args.last_log_index >= last_log_index);
+  if (log_up_to_date && (voted_for == -1 || voted_for == args.candidate_id)) {
+    voted_for = args.candidate_id;
+    reply.vote_granted = true;
+    last_rpc_time = std::chrono::steady_clock::now();
+  }
+
+  return reply;
 }
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::handle_request_vote_reply(
     int target, const RequestVoteArgs arg, const RequestVoteReply reply) {
-  /* Lab3: Your code here */
+  std::unique_lock<std::mutex> lock(mtx);
+
+  // if reply's term > current term, I can't be leader, convert to follower
+  if (reply.term > current_term) {
+    current_term = reply.term;
+    role = RaftRole::Follower;
+    leader_id = -1;
+    voted_for = -1;
+    votes_received = 0;
+    last_rpc_time = std::chrono::steady_clock::now();
+    return;
+  }
+
+  // only candidate cares about the reply
+  if (role != RaftRole::Candidate) {
+    return;
+  }
+
+  // if reply's term != current term, the reply is not for me
+  if (arg.term != current_term) {
+    return;
+  }
+
+  // if vote is not granted, do nothing
+  if (!reply.vote_granted) {
+    return;
+  }
+
+  // if vote is granted, count it
+  votes_received += 1;
+
+  // if votes received >= majority, become leader
+  int majority = static_cast<int>(node_configs.size() / 2 + 1);
+  if (votes_received >= majority) {
+    role = RaftRole::Leader;
+    leader_id = my_id;
+    last_rpc_time = std::chrono::steady_clock::now();
+  }
   return;
 }
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::append_entries(
     RpcAppendEntriesArgs rpc_arg) -> AppendEntriesReply {
-  /* Lab3: Your code here
-     >> You MAY need helper functions defined in protocol.h. */
-  return AppendEntriesReply();
+  auto args = transform_rpc_append_entries_args<Command>(rpc_arg);
+
+  std::unique_lock<std::mutex> lock(mtx);
+  AppendEntriesReply reply;
+  reply.term = current_term;
+  reply.success = false;
+
+  // reply false if leader's term < my term
+  if (args.term < current_term) {
+    return reply;
+  }
+
+  // if leader's term > my term, update current term and convert to follower
+  if (args.term > current_term) {
+    current_term = args.term;
+    role = RaftRole::Follower;
+    voted_for = -1;
+  }
+
+  leader_id = args.leader_id;
+  last_rpc_time = std::chrono::steady_clock::now();
+  reply.term = current_term;
+  reply.success = true;
+  return reply;
 }
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::handle_append_entries_reply(
     int node_id, const AppendEntriesArgs<Command> arg,
     const AppendEntriesReply reply) {
-  /* Lab3: Your code here */
-  return;
+  std::unique_lock<std::mutex> lock(mtx);
+  // if reply's term > current term,
+  // I can't be leader, convert to follower
+  if (reply.term > current_term) {
+    current_term = reply.term;
+    role = RaftRole::Follower;
+    leader_id = -1;
+    voted_for = -1;
+    votes_received = 0;
+    last_rpc_time = std::chrono::steady_clock::now();
+  }
 }
 
 template <typename StateMachine, typename Command>
@@ -380,20 +510,67 @@ void RaftNode<StateMachine, Command>::send_install_snapshot(
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::run_background_election() {
-  // Periodly check the liveness of the leader.
+  // get a random election timeout duration
+  auto random_timeout = []() {
+    static thread_local std::mt19937 rng(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    std::uniform_int_distribution<int> dist(ElectionTimeoutMin,
+                                            ElectionTimeoutMax);
+    return std::chrono::milliseconds(dist(rng));
+  };
 
-  // Work for followers and candidates.
+  auto election_timeout = random_timeout();
 
-  /* Uncomment following code when you finish */
-  // while (true) {
-  //     {
-  //         if (is_stopped()) {
-  //             return;
-  //         }
-  //         /* Lab3: Your code here */
-  //     }
-  // }
-  return;
+  // wait for the election timeout and start election
+  while (true) {
+    if (is_stopped()) {
+      return;
+    }
+
+    // sleep for a short duration to avoid busy waiting
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::unique_lock<std::mutex> lock(mtx);
+    auto now = std::chrono::steady_clock::now();
+
+    // only follower and candidate care about election timeout
+    if (role == RaftRole::Leader) {
+      last_rpc_time = now;
+      election_timeout = random_timeout();
+      lock.unlock();
+      continue;
+    }
+
+    // wait until election timeout
+    if (now - last_rpc_time < election_timeout) {
+      lock.unlock();
+      continue;
+    }
+
+    current_term += 1;
+    role = RaftRole::Candidate;          // convert to candidate
+    voted_for = my_id;                   // vote for self
+    votes_received = 1;                  // receive self vote
+    leader_id = -1;                      // no leader for now
+    last_rpc_time = now;                 // reset last rpc time
+    election_timeout = random_timeout(); // get a new election timeout
+
+    // send RequestVote RPCs to all other nodes
+    RequestVoteArgs args;
+    args.term = current_term;
+    args.candidate_id = my_id;
+    args.last_log_index = last_log_index;
+    args.last_log_term = last_log_term;
+
+    auto peers = node_configs;
+    lock.unlock();
+
+    for (const auto &cfg : peers) {
+      auto node_id = cfg.node_id;
+      if (node_id != my_id) {
+        thread_pool->enqueue(&RaftNode::send_request_vote, this, node_id, args);
+      }
+    }
+  }
 }
 
 template <typename StateMachine, typename Command>
@@ -436,21 +613,39 @@ void RaftNode<StateMachine, Command>::run_background_apply() {
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::run_background_ping() {
-  // Periodly send empty append_entries RPC to the followers.
 
-  // Only work for the leader.
+  const auto heartbeat_interval = std::chrono::milliseconds(HeartbeatInterval);
 
-  /* Uncomment following code when you finish */
-  // while (true) {
-  //     {
-  //         if (is_stopped()) {
-  //             return;
-  //         }
-  //         /* Lab3: Your code here */
-  //     }
-  // }
+  while (true) {
+    if (is_stopped()) {
+      return;
+    }
 
-  return;
+    // send heartbeats per heartbeat_interval
+    std::this_thread::sleep_for(heartbeat_interval);
+
+    // only work for leader
+    std::unique_lock<std::mutex> lock(mtx);
+    if (role != RaftRole::Leader) {
+      lock.unlock();
+      continue;
+    }
+
+    // prepare AppendEntriesArgs
+    AppendEntriesArgs<Command> args;
+    args.term = current_term;
+    args.leader_id = my_id;
+
+    auto peers = node_configs;
+    lock.unlock();
+
+    for (const auto &cfg : peers) {
+      if (cfg.node_id != my_id) {
+        thread_pool->enqueue(&RaftNode::send_append_entries, this, cfg.node_id,
+                             args);
+      }
+    }
+  }
 }
 
 /******************************************************************

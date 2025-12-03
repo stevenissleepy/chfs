@@ -18,53 +18,50 @@ const std::string RAFT_RPC_APPEND_ENTRY = "append entries";
 const std::string RAFT_RPC_INSTALL_SNAPSHOT = "install snapshot";
 
 struct RequestVoteArgs {
-  /* Lab3: Your code here */
+  int term;           // current term of candidate
+  int candidate_id;   // id of candidate requesting vote
+  int last_log_index; // index of candidate's last log entry
+  int last_log_term;  // term of candidate's last log entry
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, candidate_id, last_log_index, last_log_term)
 };
 
 struct RequestVoteReply {
-  /* Lab3: Your code here */
+  int term;          // current term, for candidate to update itself
+  bool vote_granted; // true means candidate received vote
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, vote_granted)
 };
 
 template <typename Command> struct AppendEntriesArgs {
-  /* Lab3: Your code here */
+  int term;      // leader's term
+  int leader_id; // so follower can redirect clients
 };
 
 struct RpcAppendEntriesArgs {
-  /* Lab3: Your code here */
+  int term;
+  int leader_id;
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, leader_id)
 };
 
 template <typename Command>
 RpcAppendEntriesArgs
 transform_append_entries_args(const AppendEntriesArgs<Command> &arg) {
-  /* Lab3: Your code here */
-  return RpcAppendEntriesArgs();
+  return RpcAppendEntriesArgs{arg.term, arg.leader_id};
 }
 
 template <typename Command>
 AppendEntriesArgs<Command>
 transform_rpc_append_entries_args(const RpcAppendEntriesArgs &rpc_arg) {
-  /* Lab3: Your code here */
-  return AppendEntriesArgs<Command>();
+  return AppendEntriesArgs<Command>{rpc_arg.term, rpc_arg.leader_id};
 }
 
 struct AppendEntriesReply {
-  /* Lab3: Your code here */
+  int term;
+  bool success;
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, success)
 };
 
 struct InstallSnapshotArgs {
