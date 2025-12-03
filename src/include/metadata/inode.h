@@ -120,7 +120,7 @@ public:
   auto get_size() const -> u64 { return inner_attr.size; }
 
   auto set_size(u64 sz) { inner_attr.size = sz; }
-  
+
   /**
    * Get the number of blocks of the inode
    */

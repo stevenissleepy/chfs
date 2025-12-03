@@ -164,8 +164,7 @@ auto DataServer::free_block(block_id_t block_id) -> bool {
   return true;
 }
 
-auto DataServer::get_block_version(block_id_t block_id)
-    -> version_t {
+auto DataServer::get_block_version(block_id_t block_id) -> version_t {
   auto bm = block_allocator_->bm;
   auto block_size = bm->block_size();
   const usize ver_entry_sz = sizeof(version_t);

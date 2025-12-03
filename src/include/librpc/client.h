@@ -73,8 +73,7 @@ public:
       -> ChfsResult<std::shared_ptr<RpcResponse>> {
     // Calculate whether the request is reliable or not
     bool valid =
-        reliable ||
-        (!reliable && (generator.rand(1, KFailureRate * 10)) > 10);
+        reliable || (!reliable && (generator.rand(1, KFailureRate * 10)) > 10);
 
     if (valid) {
       // Send, wait and return
@@ -116,8 +115,7 @@ public:
       -> ChfsResult<std::shared_ptr<std::future<RpcResponse>>> {
     // Also check whether the req is valid or not
     bool valid =
-        reliable ||
-        (!reliable && (generator.rand(1, KFailureRate * 10)) > 10);
+        reliable || (!reliable && (generator.rand(1, KFailureRate * 10)) > 10);
 
     if (valid) {
       rpc_count.fetch_add(1);
@@ -153,7 +151,7 @@ public:
    * Set client reliability
    */
   auto set_reliable(bool r) -> bool;
-  
+
 private:
   std::unique_ptr<rpc::client> client;
   bool reliable;

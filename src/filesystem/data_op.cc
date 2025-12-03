@@ -263,7 +263,7 @@ auto FileOperation::read_file(inode_id_t id) -> ChfsResult<std::vector<u8>> {
   u64 file_sz = 0;
   u64 read_sz = 0;
   block_id_t bid = 0;
-  Inode* inode_p = nullptr;
+  Inode *inode_p = nullptr;
 
   // 1. read the inode
   const auto block_size = this->block_manager_->block_size();

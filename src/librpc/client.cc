@@ -14,9 +14,7 @@ auto RpcClient::get_connection_state() -> rpc::client::connection_state {
   return client->get_connection_state();
 }
 
-auto RpcClient::count() -> int {
-  return rpc_count.load();
-}
+auto RpcClient::count() -> int { return rpc_count.load(); }
 
 auto RpcClient::set_reliable(bool r) -> bool {
   reliable = r;

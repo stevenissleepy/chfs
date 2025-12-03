@@ -285,7 +285,7 @@ auto InodeManager::free_inode_bitmap(inode_id_t id) -> ChfsNullResult {
 
   // get the bitmap block
   auto block_size = bm->block_size();
-  u8* buffer = new u8[block_size];
+  u8 *buffer = new u8[block_size];
   auto read_res = bm->read_block(bitmap_block_id, buffer);
   if (read_res.is_err()) {
     delete[] buffer;
