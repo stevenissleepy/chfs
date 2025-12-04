@@ -203,6 +203,14 @@ RaftNode<StateMachine, Command>::RaftNode(int node_id,
   voted_for = log_storage->voted_for();
   state = std::make_unique<StateMachine>();
 
+  auto snapshot_blob = log_storage->snapshot_data();
+  int snapshot_idx = log_storage->snapshot_index();
+  if (!snapshot_blob.empty()) {
+    state->apply_snapshot(snapshot_blob);
+  }
+  commit_index = std::max(commit_index, snapshot_idx);
+  last_applied = std::max(last_applied, snapshot_idx);
+
   // leader should remember next_index and match_index for each follower
   next_index.resize(node_configs.size(), 1);
   match_index.resize(node_configs.size(), 0);
@@ -320,14 +328,34 @@ auto RaftNode<StateMachine, Command>::new_command(std::vector<u8> cmd_data,
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::save_snapshot() -> bool {
-  /* Lab3: Your code here */
+  std::unique_lock<std::mutex> lock(mtx);
+  if (stopped.load() || !state) {
+    return false;
+  }
+
+  int target_index = last_applied;
+  int current_snapshot = log_storage->snapshot_index();
+  if (target_index <= current_snapshot) {
+    return true;
+  }
+
+  int target_term = log_storage->term_at(target_index);
+  auto snapshot_blob = state->snapshot();
+  log_storage->set_snapshot(target_index, target_term, snapshot_blob);
+  commit_index = std::max(commit_index, target_index);
+  last_applied = std::max(last_applied, target_index);
+  match_index[my_id] = log_storage->last_log_index();
+  next_index[my_id] = match_index[my_id] + 1;
   return true;
 }
 
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::get_snapshot() -> std::vector<u8> {
-  /* Lab3: Your code here */
-  return std::vector<u8>();
+  std::unique_lock<std::mutex> lock(mtx);
+  if (stopped.load() || !state) {
+    return std::vector<u8>();
+  }
+  return state->snapshot();
 }
 
 /******************************************************************
@@ -433,9 +461,9 @@ template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::append_entries(
     RpcAppendEntriesArgs rpc_arg) -> AppendEntriesReply {
   auto args = transform_rpc_append_entries_args<Command>(rpc_arg);
-  int last_log_index = log_storage->last_log_index();
 
   std::unique_lock<std::mutex> lock(mtx);
+  int last_log_index = log_storage->last_log_index();
   AppendEntriesReply reply;
   reply.match_index = last_log_index;
   reply.conflict_index = last_log_index + 1;
@@ -458,6 +486,14 @@ auto RaftNode<StateMachine, Command>::append_entries(
 
   leader_id = args.leader_id;
   last_heartbeat = std::chrono::steady_clock::now();
+
+  int snapshot_index = log_storage->snapshot_index();
+  if (args.prev_log_index < snapshot_index) {
+    reply.success = false;
+    reply.term = current_term;
+    reply.conflict_index = snapshot_index + 1;
+    return reply;
+  }
 
   // prev log check: my prev log must match leader's prev log
   if (args.prev_log_index > last_log_index) {
@@ -561,16 +597,93 @@ void RaftNode<StateMachine, Command>::handle_append_entries_reply(
 template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::install_snapshot(InstallSnapshotArgs args)
     -> InstallSnapshotReply {
-  /* Lab3: Your code here */
-  return InstallSnapshotReply();
+  InstallSnapshotReply reply;
+  std::vector<u8> snapshot_blob;
+  bool apply_snapshot = false;
+
+  {
+    std::unique_lock<std::mutex> lock(mtx);
+    reply.term = current_term;
+    reply.success = false;
+
+    if (args.term < current_term) {
+      return reply;
+    }
+
+    if (args.term > current_term) {
+      current_term = args.term;
+      role = RaftRole::Follower;
+      leader_id = -1;
+      voted_for = -1;
+      votes_received = 0;
+      log_storage->set_current_term(current_term);
+      log_storage->set_voted_for(voted_for);
+    }
+
+    role = RaftRole::Follower;
+    leader_id = args.leader_id;
+    last_heartbeat = std::chrono::steady_clock::now();
+
+    if (args.last_included_index <= log_storage->snapshot_index()) {
+      reply.term = current_term;
+      reply.success = true;
+      return reply;
+    }
+
+    snapshot_blob = args.snapshot;
+    log_storage->set_snapshot(args.last_included_index, args.last_included_term,
+                              snapshot_blob);
+    commit_index = std::max(commit_index, args.last_included_index);
+    last_applied = std::max(last_applied, args.last_included_index);
+    if (my_id >= 0 && my_id < static_cast<int>(match_index.size())) {
+      match_index[my_id] = log_storage->last_log_index();
+      next_index[my_id] = match_index[my_id] + 1;
+    }
+
+    reply.term = current_term;
+    reply.success = true;
+    apply_snapshot = true;
+  }
+
+  if (apply_snapshot && state) {
+    state->apply_snapshot(snapshot_blob);
+  }
+  return reply;
 }
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::handle_install_snapshot_reply(
     int node_id, const InstallSnapshotArgs arg,
     const InstallSnapshotReply reply) {
-  /* Lab3: Your code here */
-  return;
+  std::unique_lock<std::mutex> lock(mtx);
+  if (role != RaftRole::Leader) {
+    return;
+  }
+
+  if (reply.term > current_term) {
+    current_term = reply.term;
+    role = RaftRole::Follower;
+    leader_id = -1;
+    voted_for = -1;
+    votes_received = 0;
+    last_heartbeat = std::chrono::steady_clock::now();
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
+    return;
+  }
+
+  if (node_id < 0 || node_id >= static_cast<int>(next_index.size())) {
+    return;
+  }
+
+  if (!reply.success) {
+    next_index[node_id] =
+        std::max(next_index[node_id], arg.last_included_index + 1);
+    return;
+  }
+
+  match_index[node_id] = arg.last_included_index;
+  next_index[node_id] = arg.last_included_index + 1;
 }
 
 template <typename StateMachine, typename Command>
@@ -720,8 +833,10 @@ void RaftNode<StateMachine, Command>::run_background_commit() {
         std::chrono::milliseconds(BackgroundCommitInterval));
 
     // prepare AppendEntries tasks
-    typedef std::pair<int, AppendEntriesArgs<Command>> TaskType;
-    std::vector<TaskType> tasks;
+    typedef std::pair<int, AppendEntriesArgs<Command>> AppendTask;
+    typedef std::pair<int, InstallSnapshotArgs> SnapshotTask;
+    std::vector<AppendTask> append_tasks;
+    std::vector<SnapshotTask> snapshot_tasks;
     {
       std::unique_lock<std::mutex> lock(mtx);
       // only leader can replicate logs
@@ -730,6 +845,10 @@ void RaftNode<StateMachine, Command>::run_background_commit() {
       }
 
       int last_log_index = log_storage->last_log_index();
+      int snapshot_idx = log_storage->snapshot_index();
+      int snapshot_term = log_storage->snapshot_term();
+      std::vector<u8> snapshot_blob;
+      bool snapshot_loaded = false;
       auto peers = node_configs;
       for (const auto &cfg : peers) {
         if (cfg.node_id == my_id) {
@@ -737,6 +856,20 @@ void RaftNode<StateMachine, Command>::run_background_commit() {
         }
 
         int next_idx = next_index[cfg.node_id];
+        if (next_idx <= snapshot_idx) {
+          if (!snapshot_loaded) {
+            snapshot_blob = log_storage->snapshot_data();
+            snapshot_loaded = true;
+          }
+          InstallSnapshotArgs snap_args{};
+          snap_args.term = current_term;
+          snap_args.leader_id = my_id;
+          snap_args.last_included_index = snapshot_idx;
+          snap_args.last_included_term = snapshot_term;
+          snap_args.snapshot = snapshot_blob;
+          snapshot_tasks.emplace_back(cfg.node_id, std::move(snap_args));
+          continue;
+        }
         if (next_idx > last_log_index) {
           continue;
         }
@@ -749,12 +882,18 @@ void RaftNode<StateMachine, Command>::run_background_commit() {
         args.prev_log_term = log_storage->term_at(args.prev_log_index);
         args.entries = log_storage->get_entries(next_idx, last_log_index);
 
-        tasks.emplace_back(cfg.node_id, std::move(args));
+        append_tasks.emplace_back(cfg.node_id, std::move(args));
       }
     }
 
+    for (auto &task : snapshot_tasks) {
+      auto id = task.first;
+      auto args = task.second;
+      thread_pool->enqueue(&RaftNode::send_install_snapshot, this, id, args);
+    }
+
     // send AppendEntries tasks to followers
-    for (auto &task : tasks) {
+    for (auto &task : append_tasks) {
       auto id = task.first;
       auto args = task.second;
       thread_pool->enqueue(&RaftNode::send_append_entries, this, id, args);

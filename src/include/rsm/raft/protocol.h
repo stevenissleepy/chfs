@@ -104,19 +104,21 @@ struct AppendEntriesReply {
 };
 
 struct InstallSnapshotArgs {
-  /* Lab3: Your code here */
+  int term;
+  int leader_id;
+  int last_included_index;
+  int last_included_term;
+  std::vector<u8> snapshot;
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, leader_id, last_included_index, last_included_term,
+                 snapshot)
 };
 
 struct InstallSnapshotReply {
-  /* Lab3: Your code here */
+  int term;
+  bool success;
 
-  MSGPACK_DEFINE(
-
-  )
+  MSGPACK_DEFINE(term, success)
 };
 
 } /* namespace chfs */
