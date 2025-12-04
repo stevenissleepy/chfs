@@ -195,12 +195,20 @@ RaftNode<StateMachine, Command>::RaftNode(int node_id,
   });
 
   // initialize log storage and state machine
-  log_storage = std::make_unique<RaftLog<Command>>(nullptr);
+  auto log_root = std::filesystem::path("/tmp/raft_log");
+  auto log_path = log_root / ("node_" + std::to_string(my_id) + ".bin");
+  auto bm = std::make_shared<BlockManager>(log_path.string());
+  log_storage = std::make_unique<RaftLog<Command>>(bm);
+  current_term = log_storage->current_term();
+  voted_for = log_storage->voted_for();
   state = std::make_unique<StateMachine>();
 
   // leader should remember next_index and match_index for each follower
   next_index.resize(node_configs.size(), 1);
   match_index.resize(node_configs.size(), 0);
+  int last_log_index = log_storage->last_log_index();
+  next_index[my_id] = last_log_index + 1;
+  match_index[my_id] = last_log_index;
 
   rpc_server->run(true, configs.size());
 }
@@ -349,6 +357,8 @@ auto RaftNode<StateMachine, Command>::request_vote(RequestVoteArgs args)
     role = RaftRole::Follower;
     leader_id = -1;
     voted_for = -1;
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
   }
 
   // require candidate's log is at least as up-to-date as my log
@@ -361,6 +371,7 @@ auto RaftNode<StateMachine, Command>::request_vote(RequestVoteArgs args)
     voted_for = args.candidate_id;
     reply.vote_granted = true;
     last_heartbeat = std::chrono::steady_clock::now();
+    log_storage->set_voted_for(voted_for);
   }
 
   return reply;
@@ -373,12 +384,14 @@ void RaftNode<StateMachine, Command>::handle_request_vote_reply(
 
   // if reply's term > current term, I can't be leader, convert to follower
   if (reply.term > current_term) {
-    current_term = reply.term;
     role = RaftRole::Follower;
     leader_id = -1;
+    current_term = reply.term;
     voted_for = -1;
     votes_received = 0;
     last_heartbeat = std::chrono::steady_clock::now();
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
     return;
   }
 
@@ -436,9 +449,11 @@ auto RaftNode<StateMachine, Command>::append_entries(
 
   // if leader's term > my term, update current term and convert to follower
   if (args.term > current_term) {
-    current_term = args.term;
     role = RaftRole::Follower;
+    current_term = args.term;
     voted_for = -1;
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
   }
 
   leader_id = args.leader_id;
@@ -505,6 +520,8 @@ void RaftNode<StateMachine, Command>::handle_append_entries_reply(
     voted_for = -1;
     votes_received = 0;
     last_heartbeat = std::chrono::steady_clock::now();
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
     return;
   }
 
@@ -663,10 +680,12 @@ void RaftNode<StateMachine, Command>::run_background_election() {
     }
 
     current_term += 1;
-    role = RaftRole::Candidate;          // convert to candidate
-    voted_for = my_id;                   // vote for self
-    votes_received = 1;                  // receive self vote
-    leader_id = -1;                      // no leader for now
+    role = RaftRole::Candidate; // convert to candidate
+    voted_for = my_id;          // vote for self
+    votes_received = 1;         // receive self vote
+    leader_id = -1;             // no leader for now
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
     last_heartbeat = now;                // reset last rpc time
     election_timeout = random_timeout(); // get a new election timeout
 
@@ -753,7 +772,7 @@ void RaftNode<StateMachine, Command>::run_background_apply() {
     std::this_thread::sleep_for(
         std::chrono::milliseconds(BackgroundApplyInterval));
 
-    std::vector<Command> pending;
+    std::vector<Command> commands;
     {
       std::unique_lock<std::mutex> lock(mtx);
       if (!state) {
@@ -764,12 +783,12 @@ void RaftNode<StateMachine, Command>::run_background_apply() {
         if (!log_storage->entry_at(last_applied + 1, entry)) {
           break;
         }
-        pending.push_back(entry.command);
+        commands.push_back(entry.command);
         last_applied += 1;
       }
     }
 
-    for (auto &cmd : pending) {
+    for (auto &cmd : commands) {
       state->apply_log(cmd);
     }
   }
