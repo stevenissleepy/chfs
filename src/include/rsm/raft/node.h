@@ -718,16 +718,17 @@ void RaftNode<StateMachine, Command>::run_background_commit() {
         }
 
         int next_idx = next_index[cfg.node_id];
+        if (next_idx > last_log_index) {
+          continue;
+        }
+
         AppendEntriesArgs<Command> args;
         args.term = current_term;
         args.leader_id = my_id;
         args.leader_commit = commit_index;
         args.prev_log_index = next_idx - 1;
         args.prev_log_term = log_storage->term_at(args.prev_log_index);
-
-        if (next_idx <= last_log_index) {
-          args.entries = log_storage->get_entries(next_idx, last_log_index);
-        }
+        args.entries = log_storage->get_entries(next_idx, last_log_index);
 
         tasks.emplace_back(cfg.node_id, std::move(args));
       }
@@ -783,7 +784,8 @@ void RaftNode<StateMachine, Command>::run_background_ping() {
     }
 
     // send heartbeats per heartbeat_interval
-    std::this_thread::sleep_for(std::chrono::milliseconds(HeartbeatInterval));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(BackgroundPingInterval));
 
     // only work for leader
     std::unique_lock<std::mutex> lock(mtx);
