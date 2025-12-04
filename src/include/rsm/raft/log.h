@@ -53,8 +53,8 @@ public:
 
 private:
   auto storage_block_count() const -> usize;
-  auto load_locked() -> bool;
-  auto persist_locked() -> void;
+  auto load() -> bool;
+  auto persist() -> void;
 
 private:
   struct PersistHeader {
@@ -97,8 +97,8 @@ RaftLog<Command>::RaftLog(std::shared_ptr<BlockManager> bm)
     : bm_(std::move(bm)), current_term_(0), voted_for_(-1), snapshot_index_(0),
       snapshot_term_(0) {
   std::lock_guard<std::mutex> lock(mtx);
-  if (!load_locked()) {
-    persist_locked();
+  if (!load()) {
+    persist();
   }
 }
 
@@ -108,7 +108,7 @@ template <typename Command>
 auto RaftLog<Command>::append(int term, const Command &command) -> int {
   std::lock_guard<std::mutex> lock(mtx);
   entries_.emplace_back(term, command);
-  persist_locked();
+  persist();
   return snapshot_index_ + static_cast<int>(entries_.size());
 }
 
@@ -169,7 +169,7 @@ auto RaftLog<Command>::truncate_from(int index) -> void {
   int last_index = snapshot_index_ + entries_.size();
   if (index <= snapshot_index_ + 1) {
     entries_.clear();
-    persist_locked();
+    persist();
     return;
   }
   if (index > last_index + 1) {
@@ -181,7 +181,7 @@ auto RaftLog<Command>::truncate_from(int index) -> void {
   } else if (physical_index < entries_.size()) {
     entries_.resize(physical_index);
   }
-  persist_locked();
+  persist();
 }
 
 template <typename Command>
@@ -221,7 +221,7 @@ auto RaftLog<Command>::set_current_term(int term) -> void {
     return;
   }
   current_term_ = term;
-  persist_locked();
+  persist();
 }
 
 template <typename Command>
@@ -231,7 +231,7 @@ auto RaftLog<Command>::set_voted_for(int candidate) -> void {
     return;
   }
   voted_for_ = candidate;
-  persist_locked();
+  persist();
 }
 
 template <typename Command>
@@ -272,7 +272,7 @@ auto RaftLog<Command>::set_snapshot(int index, int term,
   snapshot_index_ = index;
   snapshot_term_ = term;
   snapshot_data_ = data;
-  persist_locked();
+  persist();
 }
 
 template <typename Command>
@@ -282,7 +282,7 @@ auto RaftLog<Command>::storage_block_count() const -> usize {
   return std::min(blocks_needed, bm_->total_blocks());
 }
 
-template <typename Command> auto RaftLog<Command>::load_locked() -> bool {
+template <typename Command> auto RaftLog<Command>::load() -> bool {
   const usize block_sz = bm_->block_size();
   const usize blocks = storage_block_count();
   if (blocks == 0) {
@@ -372,7 +372,7 @@ template <typename Command> auto RaftLog<Command>::load_locked() -> bool {
   return true;
 }
 
-template <typename Command> auto RaftLog<Command>::persist_locked() -> void {
+template <typename Command> auto RaftLog<Command>::persist() -> void {
   const usize block_sz = bm_->block_size();
   const usize blocks = storage_block_count();
   CHFS_ASSERT(blocks > 0, "No space reserved for raft log");

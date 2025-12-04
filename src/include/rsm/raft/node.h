@@ -111,6 +111,11 @@ private:
   void handle_install_snapshot_reply(int target, const InstallSnapshotArgs arg,
                                      const InstallSnapshotReply reply);
 
+  /* helper utilities (mtx must be held unless noted) */
+  void transition_to_follower(int new_term, int new_leader);
+  void become_leader();
+  void reset_leader_progress(int last_log_index);
+
   /* background workers */
   void run_background_ping();
   void run_background_election();
@@ -215,8 +220,7 @@ RaftNode<StateMachine, Command>::RaftNode(int node_id,
   next_index.resize(node_configs.size(), 1);
   match_index.resize(node_configs.size(), 0);
   int last_log_index = log_storage->last_log_index();
-  next_index[my_id] = last_log_index + 1;
-  match_index[my_id] = last_log_index;
+  reset_leader_progress(last_log_index);
 
   rpc_server->run(true, configs.size());
 }
@@ -381,12 +385,7 @@ auto RaftNode<StateMachine, Command>::request_vote(RequestVoteArgs args)
   // if candidate's term > my term,
   // update current term and convert to follower
   if (args.term > current_term) {
-    current_term = args.term;
-    role = RaftRole::Follower;
-    leader_id = -1;
-    voted_for = -1;
-    log_storage->set_current_term(current_term);
-    log_storage->set_voted_for(voted_for);
+    transition_to_follower(args.term, -1);
   }
 
   // require candidate's log is at least as up-to-date as my log
@@ -412,47 +411,22 @@ void RaftNode<StateMachine, Command>::handle_request_vote_reply(
 
   // if reply's term > current term, I can't be leader, convert to follower
   if (reply.term > current_term) {
-    role = RaftRole::Follower;
-    leader_id = -1;
-    current_term = reply.term;
-    voted_for = -1;
-    votes_received = 0;
-    last_heartbeat = std::chrono::steady_clock::now();
-    log_storage->set_current_term(current_term);
-    log_storage->set_voted_for(voted_for);
+    transition_to_follower(reply.term, -1);
     return;
   }
 
-  // only candidate cares about the reply
-  if (role != RaftRole::Candidate) {
+  // if not valid
+  if (role != RaftRole::Candidate // not candidate anymore
+      || arg.term != current_term // term changed
+      || !reply.vote_granted) {   // vote not granted
     return;
   }
-
-  // if reply's term != current term, the reply is not for me
-  if (arg.term != current_term) {
-    return;
-  }
-
-  // if vote is not granted, do nothing
-  if (!reply.vote_granted) {
-    return;
-  }
-
-  // if vote is granted, count it
-  votes_received += 1;
 
   // if votes received >= majority, become leader
+  votes_received += 1;
   int majority = static_cast<int>(node_configs.size() / 2 + 1);
   if (votes_received >= majority) {
-    role = RaftRole::Leader;
-    leader_id = my_id;
-    last_heartbeat = std::chrono::steady_clock::now();
-    int last_log_index = log_storage->last_log_index();
-    for (size_t i = 0; i < next_index.size(); ++i) {
-      next_index[i] = last_log_index + 1;
-      match_index[i] = 0;
-    }
-    match_index[my_id] = last_log_index;
+    become_leader();
   }
   return;
 }
@@ -475,17 +449,7 @@ auto RaftNode<StateMachine, Command>::append_entries(
     return reply;
   }
 
-  // if leader's term > my term, update current term and convert to follower
-  if (args.term > current_term) {
-    role = RaftRole::Follower;
-    current_term = args.term;
-    voted_for = -1;
-    log_storage->set_current_term(current_term);
-    log_storage->set_voted_for(voted_for);
-  }
-
-  leader_id = args.leader_id;
-  last_heartbeat = std::chrono::steady_clock::now();
+  transition_to_follower(args.term, args.leader_id);
 
   int snapshot_index = log_storage->snapshot_index();
   if (args.prev_log_index < snapshot_index) {
@@ -550,14 +514,7 @@ void RaftNode<StateMachine, Command>::handle_append_entries_reply(
 
   // term check: if reply's term > my term, convert to follower
   if (reply.term > current_term) {
-    current_term = reply.term;
-    role = RaftRole::Follower;
-    leader_id = -1;
-    voted_for = -1;
-    votes_received = 0;
-    last_heartbeat = std::chrono::steady_clock::now();
-    log_storage->set_current_term(current_term);
-    log_storage->set_voted_for(voted_for);
+    transition_to_follower(reply.term, -1);
     return;
   }
 
@@ -610,19 +567,7 @@ auto RaftNode<StateMachine, Command>::install_snapshot(InstallSnapshotArgs args)
       return reply;
     }
 
-    if (args.term > current_term) {
-      current_term = args.term;
-      role = RaftRole::Follower;
-      leader_id = -1;
-      voted_for = -1;
-      votes_received = 0;
-      log_storage->set_current_term(current_term);
-      log_storage->set_voted_for(voted_for);
-    }
-
-    role = RaftRole::Follower;
-    leader_id = args.leader_id;
-    last_heartbeat = std::chrono::steady_clock::now();
+    transition_to_follower(args.term, args.leader_id);
 
     if (args.last_included_index <= log_storage->snapshot_index()) {
       reply.term = current_term;
@@ -661,14 +606,7 @@ void RaftNode<StateMachine, Command>::handle_install_snapshot_reply(
   }
 
   if (reply.term > current_term) {
-    current_term = reply.term;
-    role = RaftRole::Follower;
-    leader_id = -1;
-    voted_for = -1;
-    votes_received = 0;
-    last_heartbeat = std::chrono::steady_clock::now();
-    log_storage->set_current_term(current_term);
-    log_storage->set_voted_for(voted_for);
+    transition_to_follower(reply.term, -1);
     return;
   }
 
@@ -745,6 +683,49 @@ void RaftNode<StateMachine, Command>::send_install_snapshot(
   } else {
     // RPC fails
   }
+}
+
+/******************************************************************
+
+                        Helper Utilities
+
+*******************************************************************/
+
+template <typename StateMachine, typename Command>
+void RaftNode<StateMachine, Command>::transition_to_follower(int new_term,
+                                                             int new_leader) {
+  if (new_term > current_term) {
+    current_term = new_term;
+    voted_for = -1;
+    log_storage->set_current_term(current_term);
+    log_storage->set_voted_for(voted_for);
+  }
+  role = RaftRole::Follower;
+  leader_id = new_leader;
+  votes_received = 0;
+  last_heartbeat = std::chrono::steady_clock::now();
+}
+
+template <typename StateMachine, typename Command>
+void RaftNode<StateMachine, Command>::reset_leader_progress(
+    int last_log_index) {
+  for (size_t i = 0; i < next_index.size(); ++i) {
+    next_index[i] = last_log_index + 1;
+    match_index[i] = 0;
+  }
+  if (my_id >= 0 && my_id < static_cast<int>(match_index.size())) {
+    match_index[my_id] = last_log_index;
+  }
+}
+
+template <typename StateMachine, typename Command>
+void RaftNode<StateMachine, Command>::become_leader() {
+  role = RaftRole::Leader;
+  leader_id = my_id;
+  votes_received = 0;
+  last_heartbeat = std::chrono::steady_clock::now();
+  int last_log_index = log_storage->last_log_index();
+  reset_leader_progress(last_log_index);
 }
 
 /******************************************************************
