@@ -146,22 +146,25 @@ private:
   std::unique_ptr<std::thread> background_apply;
 
   int voted_for;
-  int last_log_index;
-  int last_log_term;
-  std::chrono::steady_clock::time_point last_rpc_time;
   int votes_received;
+  std::chrono::steady_clock::time_point last_heartbeat;
+  std::vector<int> next_index;  // index of the next log entry to each follower
+  std::vector<int> match_index; // index of follower's highest log entry known
+  int commit_index;             // where should I commit to
+  int last_applied;             // where have I committed
 };
 
+// Constructor and Destructor
 template <typename StateMachine, typename Command>
 RaftNode<StateMachine, Command>::RaftNode(int node_id,
                                           std::vector<RaftNodeConfig> configs)
     : network_stat(true), node_configs(configs), my_id(node_id), stopped(true),
       role(RaftRole::Follower), current_term(0), leader_id(-1), voted_for(-1),
-      last_log_index(0), last_log_term(0),
-      last_rpc_time(std::chrono::steady_clock::now()), votes_received(0) {
-  auto my_config = node_configs[my_id];
+      votes_received(0), last_heartbeat(std::chrono::steady_clock::now()),
+      commit_index(0), last_applied(0) {
 
   /* launch RPC server */
+  auto my_config = node_configs[my_id];
   rpc_server =
       std::make_unique<RpcServer>(my_config.ip_address, my_config.port);
 
@@ -191,7 +194,13 @@ RaftNode<StateMachine, Command>::RaftNode(int node_id,
     return this->install_snapshot(arg);
   });
 
-  /* Lab3: Your code here */
+  // initialize log storage and state machine
+  log_storage = std::make_unique<RaftLog<Command>>(nullptr);
+  state = std::make_unique<StateMachine>();
+
+  // leader should remember next_index and match_index for each follower
+  next_index.resize(node_configs.size(), 1);
+  match_index.resize(node_configs.size(), 0);
 
   rpc_server->run(true, configs.size());
 }
@@ -224,8 +233,7 @@ auto RaftNode<StateMachine, Command>::start() -> int {
   {
     std::unique_lock<std::mutex> lock(clients_mtx);
     for (const auto &cfg : node_configs) {
-      auto client =
-          std::make_unique<RpcClient>(cfg.ip_address, cfg.port, true);
+      auto client = std::make_unique<RpcClient>(cfg.ip_address, cfg.port, true);
       rpc_clients_map[cfg.node_id] = std::move(client);
     }
   }
@@ -278,8 +286,28 @@ template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::new_command(std::vector<u8> cmd_data,
                                                   int cmd_size)
     -> std::tuple<bool, int, int> {
-  /* Lab3: Your code here */
-  return std::make_tuple(false, -1, -1);
+  std::unique_lock<std::mutex> lock(mtx);
+  // only leader can accept new commands
+  if (stopped.load() || role != RaftRole::Leader) {
+    return std::make_tuple(false, current_term, -1);
+  }
+
+  // validate the command data
+  if (cmd_size <= 0 || static_cast<int>(cmd_data.size()) < cmd_size) {
+    int last_log_index = log_storage->last_log_index();
+    return std::make_tuple(false, current_term, last_log_index);
+  }
+  if (static_cast<int>(cmd_data.size()) > cmd_size) {
+    cmd_data.resize(cmd_size);
+  }
+
+  // append the command to the log
+  Command command;
+  command.deserialize(cmd_data, cmd_size);
+  int new_index = log_storage->append(current_term, command);
+  match_index[my_id] = new_index;
+  next_index[my_id] = new_index + 1;
+  return std::make_tuple(true, current_term, new_index);
 }
 
 template <typename StateMachine, typename Command>
@@ -324,13 +352,15 @@ auto RaftNode<StateMachine, Command>::request_vote(RequestVoteArgs args)
   }
 
   // require candidate's log is at least as up-to-date as my log
+  int last_log_index = log_storage->last_log_index();
+  int last_log_term = log_storage->last_log_term();
   bool log_up_to_date = (args.last_log_term > last_log_term) ||
                         (args.last_log_term == last_log_term &&
                          args.last_log_index >= last_log_index);
   if (log_up_to_date && (voted_for == -1 || voted_for == args.candidate_id)) {
     voted_for = args.candidate_id;
     reply.vote_granted = true;
-    last_rpc_time = std::chrono::steady_clock::now();
+    last_heartbeat = std::chrono::steady_clock::now();
   }
 
   return reply;
@@ -348,7 +378,7 @@ void RaftNode<StateMachine, Command>::handle_request_vote_reply(
     leader_id = -1;
     voted_for = -1;
     votes_received = 0;
-    last_rpc_time = std::chrono::steady_clock::now();
+    last_heartbeat = std::chrono::steady_clock::now();
     return;
   }
 
@@ -375,7 +405,13 @@ void RaftNode<StateMachine, Command>::handle_request_vote_reply(
   if (votes_received >= majority) {
     role = RaftRole::Leader;
     leader_id = my_id;
-    last_rpc_time = std::chrono::steady_clock::now();
+    last_heartbeat = std::chrono::steady_clock::now();
+    int last_log_index = log_storage->last_log_index();
+    for (size_t i = 0; i < next_index.size(); ++i) {
+      next_index[i] = last_log_index + 1;
+      match_index[i] = 0;
+    }
+    match_index[my_id] = last_log_index;
   }
   return;
 }
@@ -384,14 +420,17 @@ template <typename StateMachine, typename Command>
 auto RaftNode<StateMachine, Command>::append_entries(
     RpcAppendEntriesArgs rpc_arg) -> AppendEntriesReply {
   auto args = transform_rpc_append_entries_args<Command>(rpc_arg);
+  int last_log_index = log_storage->last_log_index();
 
   std::unique_lock<std::mutex> lock(mtx);
   AppendEntriesReply reply;
-  reply.term = current_term;
-  reply.success = false;
+  reply.match_index = last_log_index;
+  reply.conflict_index = last_log_index + 1;
 
-  // reply false if leader's term < my term
+  // term check: leader's term must >= my term
   if (args.term < current_term) {
+    reply.success = false;
+    reply.term = current_term;
     return reply;
   }
 
@@ -403,9 +442,48 @@ auto RaftNode<StateMachine, Command>::append_entries(
   }
 
   leader_id = args.leader_id;
-  last_rpc_time = std::chrono::steady_clock::now();
-  reply.term = current_term;
+  last_heartbeat = std::chrono::steady_clock::now();
+
+  // prev log check: my prev log must match leader's prev log
+  if (args.prev_log_index > last_log_index) {
+    reply.success = false;
+    reply.term = current_term;
+    reply.conflict_index = last_log_index + 1;
+    return reply;
+  }
+
+  int prev_log_term = log_storage->term_at(args.prev_log_index);
+  if (prev_log_term != args.prev_log_term) {
+    int conflict_index = args.prev_log_index;
+    int pre_conflict_term = log_storage->term_at(conflict_index - 1);
+    while (conflict_index > 0 && pre_conflict_term == prev_log_term) {
+      conflict_index--;
+      pre_conflict_term = log_storage->term_at(conflict_index - 1);
+    }
+    reply.success = false;
+    reply.term = current_term;
+    reply.conflict_index = conflict_index;
+    return reply;
+  }
+
+  // append new entries
+  log_storage->truncate_from(args.prev_log_index + 1);
+  for (const auto &entry : args.entries) {
+    log_storage->append(entry.term, entry.command);
+  }
+  last_log_index = log_storage->last_log_index();
+
+  // commit entries
+  if (args.leader_commit > commit_index) {
+    commit_index = std::min(args.leader_commit, last_log_index);
+  }
+
+  // set reply
   reply.success = true;
+  reply.term = current_term;
+  reply.match_index = args.prev_log_index + args.entries.size();
+  reply.conflict_index = reply.match_index + 1;
+
   return reply;
 }
 
@@ -414,15 +492,52 @@ void RaftNode<StateMachine, Command>::handle_append_entries_reply(
     int node_id, const AppendEntriesArgs<Command> arg,
     const AppendEntriesReply reply) {
   std::unique_lock<std::mutex> lock(mtx);
-  // if reply's term > current term,
-  // I can't be leader, convert to follower
+  // only leader cares about the reply
+  if (role != RaftRole::Leader) {
+    return;
+  }
+
+  // term check: if reply's term > my term, convert to follower
   if (reply.term > current_term) {
     current_term = reply.term;
     role = RaftRole::Follower;
     leader_id = -1;
     voted_for = -1;
     votes_received = 0;
-    last_rpc_time = std::chrono::steady_clock::now();
+    last_heartbeat = std::chrono::steady_clock::now();
+    return;
+  }
+
+  // prev_log check failed
+  if (!reply.success) {
+    if (node_id >= 0 && node_id < next_index.size()) {
+      next_index[node_id] = std::max(1, reply.conflict_index);
+    }
+    return;
+  }
+
+  // update next_index and match_index
+  match_index[node_id] = reply.match_index;
+  next_index[node_id] = reply.match_index + 1;
+
+  // try to commit entries
+  int last_log_index = log_storage->last_log_index();
+  int majority = static_cast<int>(node_configs.size() / 2 + 1);
+  for (int idx = last_log_index; idx > commit_index; --idx) {
+    int count = 0;
+    for (size_t i = 0; i < match_index.size(); ++i) {
+      int matched = match_index[i];
+      if (static_cast<int>(i) == my_id) {
+        matched = std::max(matched, last_log_index);
+      }
+      if (matched >= idx) {
+        count++;
+      }
+    }
+    if (count >= majority && log_storage->term_at(idx) == current_term) {
+      commit_index = idx;
+      break;
+    }
   }
 }
 
@@ -528,20 +643,21 @@ void RaftNode<StateMachine, Command>::run_background_election() {
     }
 
     // sleep for a short duration to avoid busy waiting
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(BackgroundElectionInterval));
     std::unique_lock<std::mutex> lock(mtx);
     auto now = std::chrono::steady_clock::now();
 
     // only follower and candidate care about election timeout
     if (role == RaftRole::Leader) {
-      last_rpc_time = now;
+      last_heartbeat = now;
       election_timeout = random_timeout();
       lock.unlock();
       continue;
     }
 
     // wait until election timeout
-    if (now - last_rpc_time < election_timeout) {
+    if (now - last_heartbeat < election_timeout) {
       lock.unlock();
       continue;
     }
@@ -551,15 +667,15 @@ void RaftNode<StateMachine, Command>::run_background_election() {
     voted_for = my_id;                   // vote for self
     votes_received = 1;                  // receive self vote
     leader_id = -1;                      // no leader for now
-    last_rpc_time = now;                 // reset last rpc time
+    last_heartbeat = now;                // reset last rpc time
     election_timeout = random_timeout(); // get a new election timeout
 
     // send RequestVote RPCs to all other nodes
     RequestVoteArgs args;
     args.term = current_term;
     args.candidate_id = my_id;
-    args.last_log_index = last_log_index;
-    args.last_log_term = last_log_term;
+    args.last_log_index = log_storage->last_log_index();
+    args.last_log_term = log_storage->last_log_term();
 
     auto peers = node_configs;
     lock.unlock();
@@ -575,46 +691,91 @@ void RaftNode<StateMachine, Command>::run_background_election() {
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::run_background_commit() {
-  // Periodly send logs to the follower.
 
-  // Only work for the leader.
+  while (true) {
+    if (is_stopped()) {
+      return;
+    }
+    // replicate logs per replicate_interval
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(BackgroundCommitInterval));
 
-  /* Uncomment following code when you finish */
-  // while (true) {
-  //     {
-  //         if (is_stopped()) {
-  //             return;
-  //         }
-  //         /* Lab3: Your code here */
-  //     }
-  // }
+    // prepare AppendEntries tasks
+    typedef std::pair<int, AppendEntriesArgs<Command>> TaskType;
+    std::vector<TaskType> tasks;
+    {
+      std::unique_lock<std::mutex> lock(mtx);
+      // only leader can replicate logs
+      if (role != RaftRole::Leader) {
+        continue;
+      }
 
-  return;
+      int last_log_index = log_storage->last_log_index();
+      auto peers = node_configs;
+      for (const auto &cfg : peers) {
+        if (cfg.node_id == my_id) {
+          continue;
+        }
+
+        int next_idx = next_index[cfg.node_id];
+        AppendEntriesArgs<Command> args;
+        args.term = current_term;
+        args.leader_id = my_id;
+        args.leader_commit = commit_index;
+        args.prev_log_index = next_idx - 1;
+        args.prev_log_term = log_storage->term_at(args.prev_log_index);
+
+        if (next_idx <= last_log_index) {
+          args.entries = log_storage->get_entries(next_idx, last_log_index);
+        }
+
+        tasks.emplace_back(cfg.node_id, std::move(args));
+      }
+    }
+
+    // send AppendEntries tasks to followers
+    for (auto &task : tasks) {
+      auto id = task.first;
+      auto args = task.second;
+      thread_pool->enqueue(&RaftNode::send_append_entries, this, id, args);
+    }
+  }
 }
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::run_background_apply() {
-  // Periodly apply committed logs the state machine
+  while (true) {
+    if (is_stopped()) {
+      return;
+    }
 
-  // Work for all the nodes.
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(BackgroundApplyInterval));
 
-  /* Uncomment following code when you finish */
-  // while (true) {
-  //     {
-  //         if (is_stopped()) {
-  //             return;
-  //         }
-  //         /* Lab3: Your code here */
-  //     }
-  // }
+    std::vector<Command> pending;
+    {
+      std::unique_lock<std::mutex> lock(mtx);
+      if (!state) {
+        continue;
+      }
+      while (last_applied < commit_index) {
+        LogEntry<Command> entry;
+        if (!log_storage->entry_at(last_applied + 1, entry)) {
+          break;
+        }
+        pending.push_back(entry.command);
+        last_applied += 1;
+      }
+    }
 
-  return;
+    for (auto &cmd : pending) {
+      state->apply_log(cmd);
+    }
+  }
 }
 
 template <typename StateMachine, typename Command>
 void RaftNode<StateMachine, Command>::run_background_ping() {
-
-  const auto heartbeat_interval = std::chrono::milliseconds(HeartbeatInterval);
 
   while (true) {
     if (is_stopped()) {
@@ -622,7 +783,7 @@ void RaftNode<StateMachine, Command>::run_background_ping() {
     }
 
     // send heartbeats per heartbeat_interval
-    std::this_thread::sleep_for(heartbeat_interval);
+    std::this_thread::sleep_for(std::chrono::milliseconds(HeartbeatInterval));
 
     // only work for leader
     std::unique_lock<std::mutex> lock(mtx);
@@ -635,6 +796,9 @@ void RaftNode<StateMachine, Command>::run_background_ping() {
     AppendEntriesArgs<Command> args;
     args.term = current_term;
     args.leader_id = my_id;
+    args.leader_commit = commit_index;
+    args.prev_log_index = log_storage->last_log_index();
+    args.prev_log_term = log_storage->last_log_term();
 
     auto peers = node_configs;
     lock.unlock();

@@ -36,32 +36,71 @@ struct RequestVoteReply {
 template <typename Command> struct AppendEntriesArgs {
   int term;      // leader's term
   int leader_id; // so follower can redirect clients
+  int prev_log_index;
+  int prev_log_term;
+  int leader_commit;
+  std::vector<LogEntry<Command>> entries;
 };
 
 struct RpcAppendEntriesArgs {
   int term;
   int leader_id;
+  int prev_log_index;
+  int prev_log_term;
+  int leader_commit;
+  std::vector<int> entry_terms;
+  std::vector<int> entry_sizes;
+  std::vector<std::vector<u8>> entry_data;
 
-  MSGPACK_DEFINE(term, leader_id)
+  MSGPACK_DEFINE(term, leader_id, prev_log_index, prev_log_term, leader_commit,
+                 entry_terms, entry_sizes, entry_data)
 };
 
 template <typename Command>
 RpcAppendEntriesArgs
 transform_append_entries_args(const AppendEntriesArgs<Command> &arg) {
-  return RpcAppendEntriesArgs{arg.term, arg.leader_id};
+  RpcAppendEntriesArgs rpc_arg;
+  rpc_arg.term = arg.term;
+  rpc_arg.leader_id = arg.leader_id;
+  rpc_arg.prev_log_index = arg.prev_log_index;
+  rpc_arg.prev_log_term = arg.prev_log_term;
+  rpc_arg.leader_commit = arg.leader_commit;
+  for (const auto &entry : arg.entries) {
+    rpc_arg.entry_terms.push_back(entry.term);
+    int cmd_size = static_cast<int>(entry.command.size());
+    rpc_arg.entry_sizes.push_back(cmd_size);
+    rpc_arg.entry_data.push_back(entry.command.serialize(cmd_size));
+  }
+  return rpc_arg;
 }
 
 template <typename Command>
 AppendEntriesArgs<Command>
 transform_rpc_append_entries_args(const RpcAppendEntriesArgs &rpc_arg) {
-  return AppendEntriesArgs<Command>{rpc_arg.term, rpc_arg.leader_id};
+  AppendEntriesArgs<Command> arg;
+  arg.term = rpc_arg.term;
+  arg.leader_id = rpc_arg.leader_id;
+  arg.prev_log_index = rpc_arg.prev_log_index;
+  arg.prev_log_term = rpc_arg.prev_log_term;
+  arg.leader_commit = rpc_arg.leader_commit;
+  for (size_t i = 0; i < rpc_arg.entry_terms.size(); ++i) {
+    Command command;
+    int sz = (i < rpc_arg.entry_sizes.size()) ? rpc_arg.entry_sizes[i] : 0;
+    if (i < rpc_arg.entry_data.size()) {
+      command.deserialize(rpc_arg.entry_data[i], sz);
+    }
+    arg.entries.emplace_back(rpc_arg.entry_terms[i], command);
+  }
+  return arg;
 }
 
 struct AppendEntriesReply {
   int term;
   bool success;
+  int match_index;
+  int conflict_index;
 
-  MSGPACK_DEFINE(term, success)
+  MSGPACK_DEFINE(term, success, match_index, conflict_index)
 };
 
 struct InstallSnapshotArgs {
